@@ -288,6 +288,15 @@ functions = [
 	{ address = 0x380221, size = 0x5A },
 	{ address = 0x380D23, size = 0x71 },
 	{ address = 0x383E6A, size = 0x50 },
+	# More XPP dispatch-table targets (table read directly, 2026-11-28, crash 5 at 0x37F67A). Ghidra didn't
+	# know these either. Size = distance to the next known function start.
+	{ address = 0x37F67A, size = 0x6C },
+	{ address = 0x37FD9C, size = 0x35 },
+	{ address = 0x382BEC, size = 0x52 },
+	{ address = 0x382C3E, size = 0x24 },
+	{ address = 0x383021, size = 0x3B },
+	{ address = 0x383640, size = 0x154 },
+	{ address = 0x384481, size = 0xE2 },
 ]
 
 # banned_addresses: ranges not to recompile.
