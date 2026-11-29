@@ -27,7 +27,9 @@ uint32_t g_playerStructAddrs[4] = {};
 uint32_t g_multiplayerPlayerCount = 0;
 
 // ---- Shadow feature hooks: no-ops for Heroes
-void InitMultiCoreMutexesPatches() {}
+void HeroesInitRwLocks();   // heroes/rw_thread_safety.cpp
+void HeroesInitMoreLocks(); // heroes/rw_thread_safety.cpp
+void InitMultiCoreMutexesPatches() { HeroesInitRwLocks(); HeroesInitMoreLocks(); }
 void PatchUnixStrings() {}
 void ReloadedValuePatches() {}
 void CodeValuePatches() {}

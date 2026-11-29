@@ -203,6 +203,9 @@ set(HEROES_RECOMP_PATCHES_CXX_SOURCES
 set(HEROES_RECOMP_HEROES_CXX_SOURCES
     "heroes/kernel_stubs.cpp"
     "heroes/patch_stubs.cpp"
+    "heroes/rw_thread_safety.cpp"
+    "heroes/xapi_drives.cpp"
+    "heroes/rw_texture_fix.cpp"
 )
 
 

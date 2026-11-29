@@ -164,6 +164,21 @@ uint32_t AllocateHeap_r(int a1, uint32_t a2, uint32_t size, int a4, int a5, uint
 	return g_memory.MapVirtual(g_userHeap.Alloc(size));
 }
 
+// Heroes: RtlDestroyHeap counterpart to AllocateHeap_r (Shadow never destroys a heap, so upstream has no hook).
+// AllocateHeap_r hands out a plain host block as the "heap handle", so the original RtlDestroyHeap would walk
+// garbage (crash 7: read at guest 0x40F). Free the handle block; return NULL = success, like RtlDestroyHeap.
+// Blocks allocated "in" that heap come from g_userHeap and are not freed here (the original would release them).
+// @address 0x276286 (called by HeapDestroy 0x2781A1)
+// @original sub_276286 (RtlDestroyHeap)
+// @status partial
+// @tested builds only
+uint32_t RtlDestroyHeap_r(uint32_t heapHandle)
+{
+	if (heapHandle)
+		g_userHeap.Free(g_memory.Translate(heapHandle));
+	return 0;
+}
+
 void free_r(uint32_t mem)
 {
 	g_userHeap.Free(g_memory.Translate(mem));
@@ -191,6 +206,10 @@ GUEST_FUNCTION_HOOK(sub_276C91, AllocateHeap_r);
 
 GUEST_FUNCTION_HOOK_STDCALL(sub_2770B5, RtlAllocateHeap);
 GUEST_FUNCTION_HOOK_STDCALL(sub_277A24, RtlReAllocateHeap); //will get called by realloc too
+GUEST_FUNCTION_HOOK_STDCALL(sub_276286, RtlDestroyHeap_r); // Heroes-only, see RtlDestroyHeap_r
+// Heroes: RtlSizeHeap (reads the block header at ptr-0x0B/-0x10/-0x18), called by sub_27E335. The host already
+// had RtlSizeHeap; Shadow never hooked it. Found by the heap entry-point audit (tools/ghidra_scripts/EntryPoints.java).
+GUEST_FUNCTION_HOOK_STDCALL(sub_276713, RtlSizeHeap);
 #if 0 // HEROES-TODO: Heroes doesn't link XAPI VirtualAlloc (Shadow sub_2ADA9A); every NtAllocateVirtualMemory caller is heap-internal
 GUEST_FUNCTION_HOOK_STDCALL(sub_2ADA9A, XAPILIB_VirtualAlloc_r);
 #endif // HEROES-TODO
