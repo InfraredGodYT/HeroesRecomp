@@ -196,6 +196,10 @@ def main():
             break
     votes = compute_votes()
     exact = matched
+    # Every matched pair (used by sdk_audit.py): 'shadow heroes method'
+    with open(P + "pairs.txt", "w") as fp:
+        for sa, ha in sorted(matched.items()):
+            fp.write("0x%X 0x%X %s\n" % (sa, ha, method[sa]))
 
     # 3. fuzzy index: 8-byte chunks of masked Heroes functions
     def chunks(s):

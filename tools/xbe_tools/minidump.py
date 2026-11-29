@@ -88,6 +88,9 @@ for nm, off in (("rax", 0x78), ("rcx", 0x80), ("rdx", 0x88), ("rbx", 0x90), ("rs
                 ("r12", 0xD8), ("r13", 0xE0), ("r14", 0xE8), ("r15", 0xF0), ("rip", 0xF8)):
     regs[nm] = struct.unpack_from("<Q", ctx, off)[0]
 print("  " + "  ".join("%s=%X" % kv for kv in regs.items()))
+if regs["rip"] == 0 and 0x10000 <= regs["rax"] < 0x800000:
+    print("  => jumped to host address 0 with rax=0x%X: most likely an indirect call to a guest function that
+     XboxRecomp2 never translated. Add 0x%X to [fixes] functions (check it in Ghidra first)." % (regs["rax"], regs["rax"]))
 
 exe_base = next((b for b, s, n in mods if n.lower().endswith(a.exe.lower().replace("/", "\\").split("\\")[-1].lower())), None)
 pe = open(a.exe, "rb").read(0x400)
