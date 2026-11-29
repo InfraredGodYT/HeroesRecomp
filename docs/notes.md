@@ -226,3 +226,15 @@ The installer used Shadow Recompiled's own branding: an edited official Shadow r
 - **Lesson:** search **all** sections for pointers to Ghidra-only functions, code sections included.
 - **Not a function:** `0x320C3C` (`caseD_0`, referenced from `.text:0x32166C`) is a `switch` case label. If it ever crashes, it needs a `[[switch]]` entry, not a function.
 - **Branding:** the menu cursor/hover sound (`sys_menu_cursor.ogg`, Shadow's gun cock) is now Heroes' menu beep.
+
+## 2026-11-28: Sixth crash, batch of data-referenced functions
+
+- **The log works now** (upstream logger fix, `*> run.log`). Startup reaches:
+  - the main thread (`Started thread 002796B7`)
+  - `ExQueryNonVolatileSetting` with unhandled indexes `0x7`, `0x8`, `0x103` (open question: what Heroes expects there)
+  - the first call into our stubs: **`IoCreateDevice`**
+- **Crash 6:** `sub_67A80` → `sub_2A26A0` → … → `sub_2A2BE0` made an indirect call to the missing `0x2AE130`. Its pointer is at `.data:0x53CF24`, between `1.0f` floats (a struct with a callback). Ghidra didn't know it either.
+- **Batch fix:** all **53** candidates pointed to from 4-byte-aligned `.data`/`.rdata` slots (`pointer_candidates.txt`: target right after `ret`/padding, plausible first bytes) were added to `[fixes] functions`.
+  - Every one decodes without warnings in XboxRecomp2.
+  - Discovery from known entry points: 2,591 → 3,144.
+  - Not added: candidates referenced only from `.text` (mostly switch jump tables) or from unaligned slots (coincidences).
