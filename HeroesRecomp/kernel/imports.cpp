@@ -310,6 +310,27 @@ LONG ExQueryNonVolatileSetting(
 	{
 	case 17:
 		return X_STATUS_SUCCESS;
+
+	// Heroes: standard settings Heroes queries (Shadow doesn't). A real console always answers these; "not found"
+	// sends the XDK down fallback paths a console never takes. Values = a default NTSC-U console, except the
+	// language, which follows the host's Language option (ELanguage values equal the XC_LANGUAGE codes 1..6).
+	case xbox::XC_LANGUAGE:
+	case xbox::XC_VIDEO:
+	case xbox::XC_P_CONTROL_GAMES:
+	case xbox::XC_FACTORY_AV_REGION:
+		if (ValueLength >= 4)
+		{
+			uint32_t v = 0; // XC_VIDEO 0 = 4:3, no HD modes; XC_P_CONTROL_GAMES 0 = no restriction
+			if (ValueIndex == xbox::XC_LANGUAGE)
+				v = (uint32_t)Config::Language.Value;
+			else if (ValueIndex == xbox::XC_FACTORY_AV_REGION)
+				v = 0x00400100; // NTSC-M, 60 Hz (Cxbx-Reloaded's default EEPROM value)
+			*(DWORD*)Value = v;
+			if (ResultLength) *ResultLength = 4;
+			return X_STATUS_SUCCESS;
+		}
+		break;
+
 	case 0x1000: // Language (en-US)
 		if (ValueLength >= 4)
 		{

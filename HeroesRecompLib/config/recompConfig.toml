@@ -1,14 +1,15 @@
 [main]
 file_path = "../private/default.xbe"
 out_directory_path = "../x86"
+debug = true # Heroes: runtime diagnostics during bring-up (XboxRecomp2 docs: "enable till game stable"). Turn off for speed once it boots.
 
 [optimizations]
 enable = true                    # master toggle
 eliminate_return_slot = true     # don't put return addresses on the stack where possible
 eliminate_stack_args = true      # optimise away push+pop across function calls
-trust_callee_returns = true      # trust `ret N` to restore ESP in functions we can't fully follow
+trust_callee_returns = false     # Heroes: false (docs default) during bring-up; Shadow used true. Wrong trust corrupts ESP/registers silently.
 optimize_x87 = true              # speed up x87 code
-optimize_mmx = true              # keep MMX registers in a local array so clang can optimise them
+optimize_mmx = true              # keep MMX registers in a local array so clang can optimise them (tested off 2026-12-01: identical movie output, not a bug)
 eliminate_dead_x87_status = true # skip x87 C0-C3 writes that nothing reads
 eliminate_dead_flags = true      # compute only flags later instructions read
 fuse_compare_branch = true       # turn cmp + jump into a plain `if (a < b)`
@@ -260,6 +261,24 @@ function_hooks = [
 	0x283E30, # WorldCameraEndUpdate, lock (Shadow sub_2CBA70, exact) heroes/rw_thread_safety.cpp
 	0x287610, # null-world check (Shadow sub_2D4A90, exact) heroes/rw_thread_safety.cpp
 	0x2ED370, # RW max-anisotropy write dropped (Shadow sub_309F90, exact) heroes/rw_texture_fix.cpp
+	0x279D56, # T:/U: drive mapping (Shadow sub_2B0164) heroes/xapi_drives.cpp
+	0x335360, # D3D surface creation (Shadow sub_3DA0A0, Ghidra) gpu/video.cpp
+	0x330400, # D3D (Shadow sub_3D5140, Ghidra) gpu/video.cpp
+	0x337410, # D3D draw (Shadow sub_3DC150, Ghidra) gpu/video.cpp
+	0x338780, # D3D device (Shadow sub_3DD560, Ghidra) gpu/video.cpp
+	0x2AD860, # RW (Shadow sub_2DDC00, byte pattern) gpu/video.cpp
+	0x337A50, # graphics (Ghidra-verified 2026-11-29) gpu/*.cpp
+	0x2B6E20, # graphics (Ghidra-verified 2026-11-29) gpu/*.cpp
+	0x2B7430, # RW raster texture creation -> host GuestTexture (Shadow sub_2DFE20, different registers) gpu/textures.cpp (crash 14)
+	0x2B8920, # rwD3D8NativeTextureRead -> GPU upload (Shadow sub_2ED0D0) gpu/textures.cpp (crash 14)
+	0x2B7030, # rwD3D8RasterUnlockPalette -> re-upload P8 texture with its own palette (Shadow 0x2DFA80) gpu/textures.cpp (invisible dialog text)
+	0x2755F3, 0x275974, 0x275936, 0x275847, 0x27A3A1, # XAPI WriteFile/GetFileSize/GetFileSizeEx/SetFilePointerEx/FindFirstFile kernel/io/file_system.cpp
+	0x33E6D8, 0x33F3CC, # IDirectSoundBuffer_Unlock / SetCurrentPosition (Shadow 0x3E34B8 / 0x3E4258) audio/audio.cpp (crash 18)
+	0x380194, 0x380172, 0x37FE6B, 0x37FEC1, 0x37FECD, # XGetDeviceChanges/XGetDevices/XInputOpen/XInputClose/XInputGetCapabilities heroes/xinput_ports.cpp
+	0x35E848, # graphics (Ghidra-verified 2026-11-29) gpu/*.cpp
+	0x338930, # graphics (Ghidra-verified 2026-11-29) gpu/*.cpp
+	0x338A30, # graphics (Ghidra-verified 2026-11-29) gpu/*.cpp
+	0x2B2710, # graphics (Ghidra-verified 2026-11-29) gpu/*.cpp
 ]
 
 # functions: functions discovery missed, as { address = 0x..., size = 0x... }.
@@ -315,7 +334,6 @@ functions = [
 	# Pointed to from 4-byte-aligned .data/.rdata slots (callbacks, vtables, object tables), unknown to discovery
 	# and to Ghidra. Added as a batch 2026-11-28 after crash 6 (0x2AE130, from .data:0x53CF24); every entry
 	# decodes cleanly in XboxRecomp2. Size = distance to the next known function start (capped at 0x4000).
-	{ address = 0x20026, size = 0xC5 },
 	{ address = 0x201BA, size = 0x6 },
 	{ address = 0x2024A, size = 0x6 },
 	{ address = 0x20507, size = 0x49 },
@@ -327,7 +345,6 @@ functions = [
 	{ address = 0x600EA, size = 0x16 },
 	{ address = 0x6FC40, size = 0x50 },
 	{ address = 0x800AD, size = 0x23 },
-	{ address = 0xA0003, size = 0xA },
 	{ address = 0xBB0C0, size = 0x170 },
 	{ address = 0xBEDB0, size = 0x30 },
 	{ address = 0xC6A60, size = 0x90 },
@@ -357,13 +374,12 @@ functions = [
 	{ address = 0x195640, size = 0x80 },
 	{ address = 0x198DD0, size = 0x20 },
 	{ address = 0x19D9A0, size = 0x100 },
-	{ address = 0x1F0002, size = 0x2BE },
 	{ address = 0x1FFF95, size = 0x4B },
 	{ address = 0x21BC50, size = 0x60 },
 	{ address = 0x2235C0, size = 0x70 },
 	{ address = 0x264D90, size = 0x210 },
 	{ address = 0x27EB39, size = 0x69 },
-	{ address = 0x2AE130, size = 0x2D0 },
+	{ address = 0x2AE130, size = 0x280 }, # RW D3D8 driver system fn; code ends at its jump table 0x2AE3B0
 	{ address = 0x2B7F70, size = 0x1A0 },
 	{ address = 0x2FFD90, size = 0x20 },
 	{ address = 0x304550, size = 0x70 },
@@ -385,14 +401,83 @@ functions = [
 	{ address = 0x370D98, size = 0x24 },
 	{ address = 0x370DBC, size = 0x24 },
 	{ address = 0x381BD8, size = 0x54 },
+	# Entry discovery excludes its patched first 24 bytes (invalid_instructions). Keep the entry through its ret
+	# (identical to Shadow's { 0x2AFB53, 0x72 }: same code, ret at +0x71).
+	{ address = 0x27972B, size = 0x72 },
+	# Crash 13 (2026-11-30): code reached only through data pointers that Ghidra had not marked as functions, so the
+	# 2026-11-28 sweep (Ghidra functions only) missed it. Found from code_pointers.txt: untranslated targets that are not
+	# a known loc_ label, sit right after a ret/int3/nop, and disassemble cleanly (tools/ghidra_scripts/FuncSize.java gives sizes).
+	# 0x32DF10/0x32D9F0/0x32ED70: D3D SetRenderState handlers for complex states 0x89/0x97/0x9E (table 0x339948).
+	# The 0x..0x23-byte .text ones look like vtable destructor stubs.
+	{ address = 0x8F000, size = 0x23 },
+	{ address = 0xAE3D0, size = 0x1 },
+	{ address = 0xB8D10, size = 0x40 },
+	{ address = 0xC7A30, size = 0x23 },
+	{ address = 0xC8730, size = 0x23 },
+	{ address = 0xCC630, size = 0x20 },
+	{ address = 0xDE950, size = 0x23 },
+	{ address = 0xE6CB0, size = 0x6A },
+	{ address = 0xF03C0, size = 0x23 },
+	{ address = 0xF1090, size = 0x23 },
+	{ address = 0xF2060, size = 0x23 },
+	{ address = 0xF5AE0, size = 0x23 },
+	{ address = 0xF8AB0, size = 0x23 },
+	{ address = 0x103D40, size = 0x23 },
+	{ address = 0x1093C0, size = 0x23 },
+	{ address = 0x10A220, size = 0x23 },
+	{ address = 0x122CB0, size = 0x23 },
+	{ address = 0x1270D0, size = 0x23 },
+	{ address = 0x138BE0, size = 0x23 },
+	{ address = 0x13E600, size = 0x8C },
+	{ address = 0x148990, size = 0x20 },
+	{ address = 0x174880, size = 0xA },
+	{ address = 0x195F80, size = 0x5E },
+	{ address = 0x19AB20, size = 0x20 },
+	{ address = 0x1A0F40, size = 0xB },
+	{ address = 0x21A780, size = 0x23 },
+	{ address = 0x27EB63, size = 0x3F },
+	{ address = 0x300A90, size = 0x8 },
+	{ address = 0x3038A0, size = 0x8 },
+	{ address = 0x32D9F0, size = 0x32 },
+	{ address = 0x32DF10, size = 0x41 },
+	{ address = 0x32ED70, size = 0x4E },
+	# Crash 15b (2026-11-30): code addresses that game code stores as function pointers at runtime (immediates in
+	# `mov [mem], imm` / `push imm`), invisible to the data-section sweep. Found by scanning the generated code.
+	{ address = 0x2D56D0, size = 0x6 }, # jmp [0x638380] thunk, installed by sub_2D5850, called from sub_724A0 on the first frame
+	{ address = 0x27BD8A, size = 0x3 }, # ret 8 (do-nothing callback), used by sub_27BD8D
 ]
 
 # banned_addresses: ranges not to recompile.
 banned_addresses = [
+	# RW D3D8 driver open: skip the rest of the mode comparison up to its failure RET, so the host's first mode is
+	# accepted (Shadow 0x2DD6D3-0x2DD716). Crash 10: RwEngineOpen returned 0 here.
+	{ start = 0x2AD328, end = 0x2AD364 },
 ]
 
 # invalid_instructions: bytes inside code that are data.
 invalid_instructions = [
+	# Ported from Shadow's config (2026-11-30; tools/xbe_tools/port_fixes.py + byte comparison). Same SDK/RW code.
+	{ data = 0x330D2A, size = 2 },  # infinite loop in D3D device creation (Shadow 0x3D5A6A, identical bytes)
+	{ data = 0x32FA7A, size = 2 },  # infinite loop in D3D device creation (Shadow 0x3D47BA, identical bytes)
+	{ data = 0x27972B, size = 24 }, # remove hardware access in the XBE entry point (Shadow 0x2AFB53, identical bytes)
+	{ data = 0x2AD308, size = 2 },  # RW D3D8 driver open (XBOXDeviceSystemOpen): drop the width-mismatch jump (Shadow 0x2DD6B3)
+	{ data = 0x2AD311, size = 2 },  # same, height-mismatch jump (Shadow 0x2DD6BC). The host's mode list is synthetic.
+	{ data = 0x32D751, size = 13 }, # D3D SetRenderState: drop `mov eax,[esi*4+0x386708]; or [0x33B798],eax` (Shadow 0x3D2481, identical bytes,
+	                                # "XboxSignature flag thing"). The table overlaps the kernel import thunks, so after the host fills
+	                                # them it ORs garbage into D3D's dirty flags (0x33B798). Crash 11: bogus texture-transform update.
 ]
 
 # [[switch]] and [[midasm_hook]] entries go below.
+
+# Host window/input loop on the main thread, at the end of the XBE entry point where it starts the game thread
+# (Shadow 0x2AFBBC = entry+0x69; Heroes has the identical instruction at entry+0x69). Implemented in app.cpp.
+[[midasm_hook]]
+name = "UpdateSDLEventsMidAsmHook"
+address = 0x279794
+
+# RW D3D8 driver system function 0x2AE130 (RwDevice fpSystem, request number in eax): 20-entry jump table at
+# 0x2AE3B0, not found by discovery because the function was added by hand. Case 0 = rwDEVICESYSTEMOPEN.
+[[switch]]
+register = "eax"
+base = 0x2AE141
+labels = [0x2AE2AF, 0x2AE3A6, 0x2AE346, 0x2AE350, 0x2AE28A, 0x2AE1B8, 0x2AE1CE, 0x2AE148, 0x2AE3A6, 0x2AE31B, 0x2AE274, 0x2AE373, 0x2AE31B, 0x2AE2BD, 0x2AE2D1, 0x2AE322, 0x2AE336, 0x2AE31B, 0x2AE387, 0x2AE39C]

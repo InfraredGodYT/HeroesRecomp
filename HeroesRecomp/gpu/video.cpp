@@ -3561,19 +3561,19 @@ void Video::EndGameThreadProfiler()
 // and do a hacky method to fix that.
 static thread_local bool isPresentIntervalOne = true;
 //rwD3D8RasterShowRaster (used to Present)
-#if 0 // HEROES-TODO: Shadow address(es) sub_2DDC00 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_2DDC00);
-X86_OVERRIDE_FUNC(sub_2DDC00)
+// Heroes: sub_2AD860 = Shadow sub_2DDC00 (unique byte-pattern match; uses its own global 0x611D40, Shadow 0x55F748)
+X86_FUNC_IMPL(__imp__sub_2AD860);
+X86_OVERRIDE_FUNC(sub_2AD860)
 {
 	isPresentIntervalOne = (X86_LOAD_U8(ctx.esp.u32 + 0xC) & 1) != 0;
-	__imp__sub_2DDC00(ctx, base);
+	__imp__sub_2AD860(ctx, base);
 	isPresentIntervalOne = true;
 }
-#endif // HEROES-TODO
 
 void Video::Present(X86Context* ctx)
 {
 	g_presentProfiler.Begin();
+
 
 	std::unique_lock presentLock(g_presentMutex);
 
@@ -4497,6 +4497,10 @@ static void CopyDynamicTextureToGPU(GuestTexture* tex)
 				uint32_t bpp = XBFormatBitsPerPixel(format);
 				uint32_t srcBytesPerRow = (slice.width * bpp) / 8;
 				slice.srcRowPitch = srcBytesPerRow;
+				// Heroes: a linear texture filled through LockRect uses the lock pitch (padded to PITCH_ALIGNMENT),
+				// not tightly packed rows (sizeOfTextureRect = pitch * height, set by LockTextureRect).
+				if (!isSwizzled && tex->sizeOfTextureRect != 0 && tex->g_height != 0 && mipmap_level == 0)
+					slice.srcRowPitch = tex->sizeOfTextureRect / tex->g_height;
 				slice.rowCount = slice.height;
 			}
 
@@ -4520,6 +4524,18 @@ static void CopyDynamicTextureToGPU(GuestTexture* tex)
 	// a small heuristic to ensure it's an FMV texture.
 	tex->isFmv = isSwizzled && tex->depth == 1 && tex->width > 256 && tex->height > 256 && slices.size() == 1; // fmv tex should never use mipmap.
 
+
+	// Heroes guard (crash 16): this path copies the Xbox pixels unconverted, so the Xbox and host bytes per pixel must
+	// match, otherwise the GPU copy reads past the upload buffer and the device is lost. Converted formats (P8, ...)
+	// are routed to CopyTextureToGPU by the XGSwizzleRect hook; anything else that gets here is skipped and logged.
+	if (!bCompressed && XBFormatBitsPerPixel(format) / 8 != RenderFormatSize(tex->format))
+	{
+		static int s_logged = 0;
+		if (s_logged++ < 10)
+			LOGFN_ERROR("[dyntex] skipped upload of guest 0x{:08X} {}x{}: Xbox format 0x{:X} is {} bpp, host texture is {} bytes/pixel",
+				g_memory.MapVirtual(tex), tex->width, tex->height, (uint32_t)format, XBFormatBitsPerPixel(format), RenderFormatSize(tex->format));
+		return;
+	}
 
 	auto allocation = g_uploadAllocators[g_frame].allocate(curDstOffset, PLACEMENT_ALIGNMENT);
 	uint8_t* mappedMemory = reinterpret_cast<uint8_t*>(allocation.memory);
@@ -4928,12 +4944,12 @@ static void ReplaceDeviceSurface(uint32_t device, uint32_t offset, GuestSurface*
 
 //D3D8::CDevice_InitializeFrameBuffers 
 // (this function create backbuffer and stencil)
-#if 0 // HEROES-TODO: Shadow address(es) sub_3D5140 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_3D5140);
-X86_OVERRIDE_FUNC(sub_3D5140)
+// Heroes: sub_330400 = Shadow sub_3D5140 (same decompiled body, Ghidra 2026-11-29)
+X86_FUNC_IMPL(__imp__sub_330400);
+X86_OVERRIDE_FUNC(sub_330400)
 {
 	uint32_t device = ctx.ecx.u32;
-	__imp__sub_3D5140(ctx, base);
+	__imp__sub_330400(ctx, base);
 
 	if ((int32_t)ctx.eax.u32 < 0)
 		return;
@@ -4946,7 +4962,6 @@ X86_OVERRIDE_FUNC(sub_3D5140)
 		ReplaceDeviceSurface(device, GuestDeviceAutoDepthOffset, g_defaultStencil);
 	}
 }
-#endif // HEROES-TODO
 
 // The main thread and the loading thread can both run SetRenderTarget at the same time, thus, they can read
 // the same old surface and release it twice, so memory can get corrupted, let's mutex this as a fix.
@@ -4964,6 +4979,7 @@ void D3DDevice_SetRenderTarget(X86Context& ctx, GuestSurface* surface, GuestSurf
 
 	GuestSurface* newSurface = surface;
 	GuestSurface* newDepthStencil = pNewZStencil;
+
 
 	__imp__sub_32B2D0(ctx, base);
 	ctx.SubEsp(3);
@@ -5251,6 +5267,18 @@ X86_OVERRIDE_FUNC(sub_32AF60)
 int D3DDevice_Swap(X86Context& ctx, int32_t a1)
 {
 	Video::Present(&ctx);
+
+	// Heroes fix (intro ran too fast): Heroes' game logic advances one fixed step per frame, so it relies on Present
+	// waiting for the 60 Hz vertical blank like on the Xbox. Shadow runs on a frame-time clock and doesn't need this.
+	// The host only blocks here while the swap chain queue is full, which let the startup run at 800-1200 frames/s.
+	// Loading screens (presentation interval "immediate") are already paced to 60 Hz inside Present.
+	// Higher frame rates would be an opt-in improvement (AGENTS.md phase 4), not the default.
+	if (isPresentIntervalOne)
+	{
+		thread_local FramePacer s_heroesVblankPacer;
+		s_heroesVblankPacer.SetFpsLimit(60.0);
+		s_heroesVblankPacer.EndFrame(FramePacer::WaitMode::SleepThenSpin);
+	}
 	return 0;
 }
 
@@ -5279,10 +5307,13 @@ static void ProcSetTexture(const RenderCommand& cmd)
 		}
 	}
 
+	// Heroes fix (black intro movie, one line at the top): store the texture before SetTextureInRenderThread, which
+	// computes the linear-texture coordinate scale from g_textures[]. Assigned afterwards, the scale was always the
+	// previous texture's, so a linear texture (pixel-space texcoords, 0..720) got a scale of 1 and clamped to its edge.
+	g_textures[args.index] = args.texture;
+
 	if (shouldSetTexture)
 		SetTextureInRenderThread(args.index, args.texture, args.isFixed);
-
-	g_textures[args.index] = args.texture;
 }
 
 static void ProcAddPipeline(const RenderCommand& cmd)
@@ -6440,15 +6471,15 @@ X86_OVERRIDE_FUNC(sub_2B2000)
 }
 
 //CreateStandAloneSurface
-#if 0 // HEROES-TODO: Shadow address(es) sub_3DA0A0 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_3DA0A0);
-X86_OVERRIDE_FUNC(sub_3DA0A0)
+// Heroes: sub_335360 = Shadow sub_3DA0A0 (same decompiled body, Ghidra 2026-11-29)
+X86_FUNC_IMPL(__imp__sub_335360);
+X86_OVERRIDE_FUNC(sub_335360)
 {
 
 	uint32_t Width = X86_LOAD_U32(ctx.esp.u32 + 4);
 	uint32_t Height = X86_LOAD_U32(ctx.esp.u32 + 8);
 	X_D3DFORMAT Format = (X_D3DFORMAT)X86_LOAD_U32(ctx.esp.u32 + 16);
-	__imp__sub_3DA0A0(ctx, base);
+	__imp__sub_335360(ctx, base);
 
 	ctx.esp.u32 -= 4;
 
@@ -6470,7 +6501,6 @@ X86_OVERRIDE_FUNC(sub_3DA0A0)
 
 	ctx.esp.u32 += 4;
 }
-#endif // HEROES-TODO
 
 // Stubbed DX8 functions
 
@@ -6721,13 +6751,11 @@ GUEST_FUNCTION_HOOK_STDCALL(sub_32B2D0, D3DDevice_SetRenderTarget);
 GUEST_FUNCTION_HOOK_STDCALL(sub_32B910, D3DDevice_SetViewport);
 GUEST_FUNCTION_HOOK_STDCALL(sub_331EB0, D3DDevice_Clear);
 GUEST_FUNCTION_HOOK_STDCALL(sub_3374B0, DrawIndexedPrimitive);
-#if 0 // HEROES-TODO: Shadow address(es) sub_3DC150 not matched in Heroes yet (docs/shadow-matches.md)
-GUEST_FUNCTION_HOOK_STDCALL(sub_3DC150, DrawPrimitive);
-#endif // HEROES-TODO
+// Heroes: sub_337410 = Shadow sub_3DC150 (same decompiled body, Ghidra 2026-11-29)
+GUEST_FUNCTION_HOOK_STDCALL(sub_337410, DrawPrimitive);
 GUEST_FUNCTION_HOOK_STDCALL(sub_3372A0, DrawPrimitiveUP);
-#if 0 // HEROES-TODO: Shadow address(es) sub_3DD560 not matched in Heroes yet (docs/shadow-matches.md)
-GUEST_FUNCTION_HOOK_STDCALL(sub_3DD560, D3DDevice_Swap); //Present
-#endif // HEROES-TODO
+// Heroes: sub_338780 = Shadow sub_3DD560 (same decompiled body, Ghidra 2026-11-29)
+GUEST_FUNCTION_HOOK_STDCALL(sub_338780, D3DDevice_Swap); //Present
 
 // Misc
 

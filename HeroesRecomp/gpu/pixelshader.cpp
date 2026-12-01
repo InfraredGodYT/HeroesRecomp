@@ -205,16 +205,15 @@ void SetPixelShaderConstants(LocalRenderCommandQueue& queue)
 
 
 //SetPixelShaderConstant
-#if 0 // HEROES-TODO: Shadow address(es) sub_3DC790 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_3DC790);
-X86_OVERRIDE_FUNC(sub_3DC790)
+// Heroes: sub_337A50 = Shadow sub_3DC790 (same decompiled bodies, Ghidra 2026-11-29)
+X86_FUNC_IMPL(__imp__sub_337A50);
+X86_OVERRIDE_FUNC(sub_337A50)
 {
-	__imp__sub_3DC790(ctx, base);
+	__imp__sub_337A50(ctx, base);
 
 	if (UpdatePixelShaderConstant(psh_constants))
 		g_pixelShaderConstantsAnyDirty = true;
 }
-#endif // HEROES-TODO
 
 
 // SetPixelShader

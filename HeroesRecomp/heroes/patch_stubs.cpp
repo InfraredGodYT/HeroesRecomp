@@ -116,3 +116,7 @@ int FindHudWidthPreset(float aspectRatio)
 	}
 	return -1;
 }
+
+// patches/misc_patches.cpp: Shadow's texture-name debugging flag (set by its RwTextureSetName hook, which isn't
+// built for Heroes). gpu/textures.cpp's native texture read hook clears it.
+bool foundTex = false;

@@ -206,6 +206,9 @@ set(HEROES_RECOMP_HEROES_CXX_SOURCES
     "heroes/rw_thread_safety.cpp"
     "heroes/xapi_drives.cpp"
     "heroes/rw_texture_fix.cpp"
+    "heroes/crash_logger.cpp"
+    "heroes/file_limits.cpp"
+    "heroes/xinput_ports.cpp"
 )
 
 

@@ -18,7 +18,13 @@ public class DecompileAt extends GhidraScript {
             if (arg.startsWith("lines:")) { maxLines = Integer.parseInt(arg.substring(6)); continue; }
             Address a = toAddr(arg);
             Function f = getFunctionContaining(a);
-            if (f == null) { println(arg + ": no function"); continue; }
+            if (f == null) {
+                // Not a known function yet (e.g. only reached through a pointer): create one here.
+                // Needs a run without -readOnly; Ghidra then saves the new function in the project.
+                disassemble(a);
+                f = createFunction(a, null);
+                if (f == null) { println(arg + ": no function (and could not create one)"); continue; }
+            }
             DecompileResults r = dec.decompileFunction(f, 60, monitor);
             String c = r.decompileCompleted() ? r.getDecompiledFunction().getC() : "(decompile failed: " + r.getErrorMessage() + ")";
             String[] ls = c.split("\n");

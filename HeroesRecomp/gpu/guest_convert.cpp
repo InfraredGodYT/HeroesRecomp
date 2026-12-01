@@ -1,3 +1,4 @@
+#include <os/logger.h>
 #include "video.h"
 #include "guest_convert.h"
 
@@ -17,6 +18,7 @@ RenderFormat ConvertFormat(X_D3DFORMAT format)
 	case X_D3DFMT_A8R8G8B8:
 	case X_D3DFMT_X8R8G8B8:
 	case X_D3DFMT_LIN_X8R8G8B8:
+	case X_D3DFMT_LIN_A8R8G8B8: // Heroes: the intro movie texture (720x480); was missing and fell to R8_UNORM (crash 19)
 	case X_D3DFMT_P8: 	 //Palette get converted by the CPU to ARGB in ConvertD3DTextureToARGBBuffer
 		return RenderFormat::B8G8R8A8_UNORM;
 
@@ -32,9 +34,18 @@ RenderFormat ConvertFormat(X_D3DFORMAT format)
 
 		return RenderFormat::D32_FLOAT;
 	default:
-
+	{
+		// Heroes: report unmapped formats (release builds skip the assert). The fallback R8_UNORM is 1 byte per pixel,
+		// so a texture in any wider format would be uploaded/locked wrongly.
+		static bool s_seen[256] = {};
+		if (!s_seen[format & 0xFF])
+		{
+			s_seen[format & 0xFF] = true;
+			LOGFN_ERROR("ConvertFormat: Xbox format 0x{:X} has no host mapping, using R8_UNORM", (uint32_t)format);
+		}
 		assert(false && "Unknown format");
 		return RenderFormat::R8_UNORM;
+	}
 	}
 }
 

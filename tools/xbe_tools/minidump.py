@@ -1,5 +1,7 @@
 """Read a Windows minidump (.dmp) of HeroesRecomp.exe: exception, faulting thread, and a heuristic backtrace.
-usage: python -I tools/xbe_tools/minidump.py <file.dmp> <HeroesRecomp.exe> [--symbolizer <llvm-symbolizer.exe>]
+usage: python -I tools/xbe_tools/minidump.py <file.dmp> <HeroesRecomp.exe> [--thread <id>] [--threads] [--symbolizer <llvm-symbolizer.exe>]
+--thread <id>: show that thread's registers and backtrace instead of the faulting thread's (e.g. a second crash in the log).
+--threads: list the thread ids in the dump.
 Addresses inside HeroesRecomp.exe are turned into function/file:line with llvm-symbolizer (reads the .pdb).
 The backtrace scans the crashing thread's stack for values that point into a module's code, so it can show
 a few false frames; real frames are usually the ones that form a sensible call chain.
@@ -11,6 +13,8 @@ ap.add_argument("dmp")
 ap.add_argument("exe")
 ap.add_argument("--symbolizer", default=r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\llvm-symbolizer.exe")
 ap.add_argument("--depth", type=int, default=40)
+ap.add_argument("--thread", type=int, default=None)
+ap.add_argument("--threads", action="store_true")
 a = ap.parse_args()
 
 d = open(a.dmp, "rb").read()
@@ -82,6 +86,23 @@ print("exception: 0x%08X %s in thread %d at 0x%X" % (code, names.get(code, ""), 
 if code == 0xC0000005 and len(info) >= 2:
     print("  access violation %s address 0x%X" % (["reading", "writing", "?", "?", "?", "?", "?", "?", "executing"][info[0]] if info[0] < 9 else info[0], info[1]))
 
+# thread list (stream 3): id, suspend, priority class, priority, teb, stack descriptor, context descriptor (48 bytes each)
+threads = {}
+if 3 in streams:
+    trva, _ = streams[3]
+    for i in range(struct.unpack_from("<I", d, trva)[0]):
+        e = trva + 4 + 48 * i
+        t_id = struct.unpack_from("<I", d, e)[0]
+        c_size, c_rva = struct.unpack_from("<II", d, e + 40)
+        threads[t_id] = d[c_rva:c_rva + c_size]
+if a.threads:
+    print("threads:", " ".join(str(t) for t in sorted(threads)))
+if a.thread is not None:
+    if a.thread not in threads:
+        sys.exit("thread %d not in dump" % a.thread)
+    print("showing thread %d (not the faulting thread)" % a.thread)
+    ctx = threads[a.thread]
+
 regs = {}
 for nm, off in (("rax", 0x78), ("rcx", 0x80), ("rdx", 0x88), ("rbx", 0x90), ("rsp", 0x98), ("rbp", 0xA0),
                 ("rsi", 0xA8), ("rdi", 0xB0), ("r8", 0xB8), ("r9", 0xC0), ("r10", 0xC8), ("r11", 0xD0),
@@ -89,8 +110,8 @@ for nm, off in (("rax", 0x78), ("rcx", 0x80), ("rdx", 0x88), ("rbx", 0x90), ("rs
     regs[nm] = struct.unpack_from("<Q", ctx, off)[0]
 print("  " + "  ".join("%s=%X" % kv for kv in regs.items()))
 if regs["rip"] == 0 and 0x10000 <= regs["rax"] < 0x800000:
-    print("  => jumped to host address 0 with rax=0x%X: most likely an indirect call to a guest function that
-     XboxRecomp2 never translated. Add 0x%X to [fixes] functions (check it in Ghidra first)." % (regs["rax"], regs["rax"]))
+    print("  => jumped to host address 0 with rax=0x%X: most likely an indirect call to a guest function that"
+          " XboxRecomp2 never translated. Add 0x%X to [fixes] functions (check it in Ghidra first)." % (regs["rax"], regs["rax"]))
 
 exe_base = next((b for b, s, n in mods if n.lower().endswith(a.exe.lower().replace("/", "\\").split("\\")[-1].lower())), None)
 pe = open(a.exe, "rb").read(0x400)

@@ -413,14 +413,15 @@ GUEST_FUNCTION_HOOK_STDCALL(sub_3408CA, IDirectSound_CreateSoundBuffer);
 GUEST_FUNCTION_HOOK_STDCALL(sub_34005D, IDirectSoundBuffer_SetBufferData);
 GUEST_FUNCTION_HOOK_STDCALL(sub_33F390, IDirectSoundBuffer_GetStatus);
 GUEST_FUNCTION_HOOK_STDCALL(sub_33F3E8, IDirectSoundBuffer_Lock);
-#if 0 // HEROES-TODO: Shadow address(es) sub_3E34B8 not matched in Heroes yet (docs/shadow-matches.md)
-GUEST_FUNCTION_HOOK_STDCALL(sub_3E34B8, IDirectSoundBuffer_Unlock);
-#endif // HEROES-TODO
+// Heroes sub_33E6D8 = Shadow sub_3E34B8 (identical bytes: xor eax,eax / ret 0x14, 5 bytes before Release). On Xbox it
+// does nothing; the host's Unlock hands the written audio to the host buffer (CRI ADX: Lock, write, Unlock). (crash 18)
+GUEST_FUNCTION_HOOK_STDCALL(sub_33E6D8, IDirectSoundBuffer_Unlock);
 GUEST_FUNCTION_HOOK_STDCALL(sub_33E7D5, CDirectSound_DownloadEffectsImage);
 GUEST_FUNCTION_HOOK_STDCALL(sub_33F3AC, IDirectSoundBuffer_GetCurrentPosition);
-#if 0 // HEROES-TODO: Shadow address(es) sub_3E4258 not matched in Heroes yet (docs/shadow-matches.md)
-GUEST_FUNCTION_HOOK_STDCALL(sub_3E4258, IDirectSoundBuffer_SetCurrentPosition);
-#endif // HEROES-TODO
+// Heroes sub_33F3CC = Shadow sub_3E4258 (identical wrapper bytes, between GetCurrentPosition and Lock; calls the
+// internal 0x33EE2D). Unhooked, CRI's ADX player (sub_2F8620) ran the Xbox internals on a host buffer: read of
+// guest 0x12 in sub_344EA5. (crash 18)
+GUEST_FUNCTION_HOOK_STDCALL(sub_33F3CC, IDirectSoundBuffer_SetCurrentPosition);
 GUEST_FUNCTION_HOOK_STDCALL(sub_33F310, IDirectSoundBuffer_Play);
 GUEST_FUNCTION_HOOK_STDCALL(sub_33F334, IDirectSoundBuffer_Stop);
 GUEST_FUNCTION_HOOK_STDCALL(sub_33F34C, IDirectSoundBuffer_StopEx);
@@ -433,6 +434,8 @@ GUEST_FUNCTION_HOOK_STDCALL(sub_33FA6E, IDirectSoundBuffer_SetFrequency);
 
 //3D Sound
 GUEST_FUNCTION_HOOK_STDCALL(sub_33FAEE, IDirectSoundBuffer_SetMinDistance);
+// Heroes: no SetMixBinVolumes wrapper between SetHeadroom and Play (checked 2026-11-30; Shadow's is at 0x3E4180), and no
+// game/CRI code calls one (DSOUND external-caller scan). Kept for reference.
 #if 0 // HEROES-TODO: Shadow address(es) sub_3E4180 not matched in Heroes yet (docs/shadow-matches.md)
 GUEST_FUNCTION_HOOK_STDCALL(sub_3E4180, IDirectSoundBuffer_SetMixBinVolumes_8);
 #endif // HEROES-TODO

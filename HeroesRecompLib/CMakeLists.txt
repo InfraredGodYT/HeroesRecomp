@@ -68,3 +68,11 @@ option(X87_DOUBLE_PRECISION "x87 emulation in double instead of long double" ON)
 if (X87_DOUBLE_PRECISION)
     target_compile_definitions(HeroesRecompLib PUBLIC X87_DOUBLE_PRECISION)
 endif()
+
+# Heroes debugging aid: check the recompiler's x87 stack-depth assumptions at runtime instead of trusting them.
+# A wrong assumption otherwise turns into a wild jump far from the cause (crash 11). The host reports the first
+# failure (heroes/crash_logger.cpp). Slower; off by default. Turning it on or off recompiles every generated unit.
+option(HEROES_X87_ASSUME_CHECK "check x87 depth assumptions at runtime (debugging)" OFF)
+if (HEROES_X87_ASSUME_CHECK)
+    target_compile_definitions(HeroesRecompLib PUBLIC X87_ASSUME_CHECK)
+endif()

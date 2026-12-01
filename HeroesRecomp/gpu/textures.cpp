@@ -1,3 +1,9 @@
+#include <unordered_set>
+#include <unordered_map>
+#include <string>
+#include <mutex>
+#include <map>
+#include <os/logger.h>
 #include "video.h"
 #include "swizzle.h"
 #include <user/config.h>
@@ -22,15 +28,73 @@ uint64_t NextGuestTextureGeneration();
 //we need to copy the palette data so we can convert properly when copy texture in the GPU
 static uint32_t* g_currentPaletteData;
 
-//rwD3D8RasterLockPalette
+// Heroes: palette data per raster (raster guest address -> palette entries guest address), recorded at palette lock.
+// The host converts P8 textures to 32-bit colour at upload time, so it must use the texture's own palette.
+// "Whatever palette was locked last" (Shadow's g_currentPaletteData) is wrong when the game writes the pixels before
+// the palette, as Heroes does for its PNG fonts (dialog text was invisible).
+// srcOverride: read the Xbox pixels from here instead of the texture's guest Data (defined further down).
+void CopyTextureToGPU(GuestTexture* tex, const uint8_t* srcOverride = nullptr);
+// Heroes: textures whose host lock buffer (mappedMemory) holds their current swizzled pixels, copied there from
+// XGSwizzleRect's destination. For those, the guest Data is stale (the lock handed out the host buffer instead).
+static std::mutex g_swizzledInMappedMutex;
+static std::unordered_set<GuestTexture*> g_swizzledInMapped;
+static bool Heroes_HasSwizzledCopy(GuestTexture* tex)
+{
+	std::lock_guard l(g_swizzledInMappedMutex);
+	return g_swizzledInMapped.count(tex) != 0;
+}
+static std::mutex g_rasterPalettesMutex;
+static std::unordered_map<uint32_t, uint32_t> g_rasterPalettes;
+
+static uint32_t* Heroes_FindRasterPalette(uint8_t* base, uint32_t raster)
+{
+	std::lock_guard lock(g_rasterPalettesMutex);
+	auto it = g_rasterPalettes.find(raster);
+	return it != g_rasterPalettes.end() ? (uint32_t*)(base + it->second) : nullptr;
+}
+
+//rwD3D8RasterLockPalette(void** paletteOut, RwRaster* raster, flags)
+// Heroes: arguments are read before the call (Shadow read the out pointer from ECX afterwards).
 X86_FUNC_IMPL(__imp__sub_2B6FA0);
 X86_OVERRIDE_FUNC(sub_2B6FA0)
 {
+	const uint32_t paletteOutPtr = X86_LOAD_U32(ctx.esp.u32 + 4);
+	const uint32_t raster = X86_LOAD_U32(ctx.esp.u32 + 8);
 	__imp__sub_2B6FA0(ctx, base);
 	if (ctx.eax.u32 == 1)
 	{
-		auto paletteData = X86_LOAD_U32(ctx.ecx.u32);
+		const uint32_t paletteData = X86_LOAD_U32(paletteOutPtr);
 		g_currentPaletteData = (uint32_t*)(base + paletteData);
+		std::lock_guard lock(g_rasterPalettesMutex);
+		g_rasterPalettes[raster] = paletteData;
+	}
+}
+
+// rwD3D8RasterUnlockPalette(void*, RwRaster* raster) = Shadow sub_2DFA80 (exact match). Heroes addition: the palette is
+// final now, so convert and upload the raster's P8 texture again with it.
+// @address 0x2B7030
+// @original sub_2B7030 (rwD3D8RasterUnlockPalette)
+// @status equivalent (adds a GPU upload)
+// @tested boot only
+X86_FUNC_IMPL(__imp__sub_2B7030);
+X86_OVERRIDE_FUNC(sub_2B7030)
+{
+	const uint32_t raster = X86_LOAD_U32(ctx.esp.u32 + 8);
+	__imp__sub_2B7030(ctx, base);
+	if (ctx.eax.u32 != 1 || raster == 0)
+		return;
+
+	uint32_t* palette = Heroes_FindRasterPalette(base, raster);
+	const uint32_t texAddr = X86_LOAD_U32(raster + X86_LOAD_U32(RwD3D8RasterExtOffsetAddr));
+	if (palette == nullptr || texAddr == 0)
+		return;
+
+	GuestTexture* tex = (GuestTexture*)(base + texAddr);
+	const auto xboxFormat = GetXboxPixelContainerFormat((X_D3DFORMAT)tex->guestResource.Format);
+	if (tex->texture != nullptr && XBFormatRequiresConversionToARGB(xboxFormat))
+	{
+		g_currentPaletteData = palette;
+		CopyTextureToGPU(tex, Heroes_HasSwizzledCopy(tex) ? (const uint8_t*)tex->mappedMemory : nullptr);
 	}
 }
 
@@ -294,7 +358,7 @@ static bool DiffPatchControllerGUITexture(GuestTexture* texture, uint8_t* data, 
 
 }
 
-void CopyTextureToGPU(GuestTexture* tex)
+void CopyTextureToGPU(GuestTexture* tex, const uint8_t* srcOverride)
 {
 	auto base = g_memory.base;
 	auto format = GetXboxPixelContainerFormat((X_D3DFORMAT)tex->guestResource.Format);
@@ -403,7 +467,8 @@ void CopyTextureToGPU(GuestTexture* tex)
 	for (auto& slice : slices)
 	{
 		unsigned long VirtualAddr = (unsigned long)GetDataFromXboxResource((X_D3DResource*)(&tex->guestResource));
-		uint8_t* srcData = reinterpret_cast<uint8_t*>(base + VirtualAddr + slice.srcOffset);
+		uint8_t* srcData = srcOverride ? const_cast<uint8_t*>(srcOverride) + slice.srcOffset
+			: reinterpret_cast<uint8_t*>(base + VirtualAddr + slice.srcOffset);
 		uint8_t* dstData = mappedMemory + slice.dstOffset;
 
 		// shadow tex don't have mipmap so it should be safe to do this here
@@ -485,34 +550,36 @@ void CopyTextureToGPU(GuestTexture* tex)
 		});
 }
 
-// rwD3D8NativeTextureRead
-#if 0 // HEROES-TODO: Shadow address(es) sub_2ED0D0 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_2ED0D0);
-X86_OVERRIDE_FUNC(sub_2ED0D0)
+// rwD3D8NativeTextureRead(stream, RwTexture** texture): after RenderWare reads a texture from a TXD, convert and
+// upload its pixels (unswizzle, palette conversion, D3D12 alignment).
+// Heroes sub_2B8920 = Shadow sub_2ED0D0 (same body, older RW version range; cdecl, plain ret).
+// Shadow reads the RwTexture** from ECX after the call; here it is taken from the stack argument before the call,
+// so it doesn't depend on what the compiled code leaves in ECX.
+// @address 0x2B8920
+// @original sub_2B8920 (Shadow sub_2ED0D0)
+// @status equivalent (adds the GPU upload)
+// @tested boot only
+X86_FUNC_IMPL(__imp__sub_2B8920);
+X86_OVERRIDE_FUNC(sub_2B8920)
 {
-	// call original function first
-	__imp__sub_2ED0D0(ctx, base);
+	const uint32_t texturePtrAddr = X86_LOAD_U32(ctx.esp.u32 + 8); // RwTexture**
 
-	if (ctx.eax.u32 == 1) //did the function return 1 aka was the texture created
+	__imp__sub_2B8920(ctx, base);
+
+	if (ctx.eax.u32 == 1) // the texture was created
 	{
-		auto textureAddr = X86_LOAD_U32(ctx.ecx.u32);
+		const uint32_t textureAddr = X86_LOAD_U32(texturePtrAddr);
 		RwTexture* rwTex = (RwTexture*)(base + textureAddr);
-		auto rasterAddr = X86_LOAD_U32(rwTex->raster);
-		RwRaster* raster = (RwRaster*)(base + X86_LOAD_U32(rasterAddr));
+		const uint32_t parentRaster = X86_LOAD_U32(rwTex->raster); // RwRaster.parent
 
-		//renderware doesn't store texture data in the actual raster, instead it stores it in the raster extension offset
-		auto RasterExtOffsetAddr = (uint32_t)(X86_LOAD_U32(rasterAddr) + X86_LOAD_U32(RwD3D8RasterExtOffsetAddr));
-		auto TexAddr = X86_LOAD_U32(RasterExtOffsetAddr);
-		GuestTexture* tex = (GuestTexture*)(base + TexAddr);
+		// RenderWare keeps the D3D texture in the raster plugin extension, not in the raster itself
+		const uint32_t rasterExtAddr = parentRaster + X86_LOAD_U32(RwD3D8RasterExtOffsetAddr);
+		GuestTexture* tex = (GuestTexture*)(base + X86_LOAD_U32(rasterExtAddr));
 
-		//when native texture are used, we have to compute them so the memory alignment can match what DX12 expect
-		//we also need to convert palette to regular format as DX12 does not support that directly
-		//finally we need to unswizzle texture so they can match what DX12 expect.
 		CopyTextureToGPU(tex);
 		foundTex = false;
 	}
 }
-#endif // HEROES-TODO
 
 static void UnlockTextureRect(GuestTexture* texture)
 {
@@ -529,34 +596,80 @@ static void UnlockTextureRect(GuestTexture* texture)
 	SendRenderCommand(cmd);
 }
 
+
 GuestTexture* g_currentTextureRect = nullptr;
+static thread_local bool g_uploadedDuringUnlock = false; // set when XGSwizzleRect already uploaded inside this RasterUnlock
 // rwD3D8RasterUnlock
-#if 0 // HEROES-TODO: Shadow address(es) sub_2DF870 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_2DF870);
-X86_OVERRIDE_FUNC(sub_2DF870)
+// Heroes: sub_2B6E20 = Shadow sub_2DF870 (same decompiled bodies, Ghidra 2026-11-29)
+X86_FUNC_IMPL(__imp__sub_2B6E20);
+X86_OVERRIDE_FUNC(sub_2B6E20)
 {
 	// Texture data aren't stored in the raster, instead they store the image in another raster using the extension offset to reach it
 	auto rasterAddr = X86_LOAD_U32(ctx.esp.u32 + 8); // get raster param addr 
 	auto RasterExtOffsetAddr = (uint32_t)(X86_LOAD_U32(rasterAddr) + X86_LOAD_U32(RwD3D8RasterExtOffsetAddr));
 	auto TexAddr = X86_LOAD_U32(RasterExtOffsetAddr);
 	g_currentTextureRect = (GuestTexture*)(base + TexAddr);
-	__imp__sub_2DF870(ctx, base);
+	g_uploadedDuringUnlock = false;
+	if (uint32_t* palette = Heroes_FindRasterPalette(base, rasterAddr)) // Heroes: this raster's own palette, if it has one
+		g_currentPaletteData = palette;
+	__imp__sub_2B6E20(ctx, base);
+
+	// Heroes fix (black intro movie): Sofdec writes each frame into a locked 720x480 LINEAR texture. Only swizzled
+	// textures go through XGSwizzleRect (which uploads); a linear one has nothing to swizzle, so the host never saw the
+	// new frame. Upload linear, uncompressed textures here, after the game has written them.
+	GuestTexture* tex = g_currentTextureRect;
+	if (tex && !g_uploadedDuringUnlock && tex->mappedMemory != nullptr && tex->texture != nullptr)
+	{
+		const auto xboxFormat = GetXboxPixelContainerFormat((X_D3DFORMAT)tex->guestResource.Format);
+		if (!FormatIsSwizzled(xboxFormat) && !XBFormatIsCompressed(xboxFormat))
+		{
+			UnlockTextureRect(tex);
+		}
+	}
 }
-#endif // HEROES-TODO
 
 // XGSwizzleRect - This is the final step where texture are ready for Xbox to use, we can upload safely here. (Used during FMV.)
-#if 0 // HEROES-TODO: Shadow address(es) sub_40B363 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_40B363);
-X86_OVERRIDE_FUNC(sub_40B363)
+// Heroes: sub_35E848 = Shadow sub_40B363 (same decompiled bodies, Ghidra 2026-11-29)
+X86_FUNC_IMPL(__imp__sub_35E848);
+X86_OVERRIDE_FUNC(sub_35E848)
 {
 	auto textureData = GetHostParameter(ctx, 4, CallConvention::Stdcall, ParameterType::Pointer);
 	auto bytesPerPixel = GetHostParameter(ctx, 8, CallConvention::Stdcall, ParameterType::Integer);
 
-	__imp__sub_40B363(ctx, base);
+	__imp__sub_35E848(ctx, base);
 
 	if (g_currentTextureRect)
 	{
 		auto tex = g_currentTextureRect;
+		g_uploadedDuringUnlock = true;
+
+		// Heroes fix (crash 16): the dynamic path below is Shadow's FMV path. It copies the swizzled pixels as-is, so
+		// it only works when the Xbox format and the host format have the same bytes per pixel. Heroes also swizzles
+		// palettized (P8) and other converted formats through here; uploading those raw sent the GPU a copy 4x larger
+		// than its data (device lost). Those go through CopyTextureToGPU, which does the palette/format conversion.
+		// Its source must be XGSwizzleRect's destination (textureData), not the texture's guest Data: the lock handed
+		// out the host buffer, so the guest Data is stale (invisible dialog text: the font was converted from garbage).
+		// The swizzled pixels are kept in mappedMemory so a later palette unlock can convert them again.
+		const auto xboxFormat = GetXboxPixelContainerFormat((X_D3DFORMAT)tex->guestResource.Format);
+		if (XBFormatRequiresConversionToARGB(xboxFormat) ||
+			(!XBFormatIsCompressed(xboxFormat) && XBFormatBitsPerPixel(xboxFormat) / 8 != RenderFormatSize(tex->format)))
+		{
+			const uint32_t swizzledSize = tex->g_width * tex->g_height * bytesPerPixel;
+			if (tex->mappedMemory != nullptr && swizzledSize <= tex->sizeOfTextureRect)
+			{
+				memcpy(tex->mappedMemory, (void*)textureData, swizzledSize);
+				{
+					std::lock_guard l(g_swizzledInMappedMutex);
+					g_swizzledInMapped.insert(tex);
+				}
+				CopyTextureToGPU(tex, (const uint8_t*)tex->mappedMemory);
+			}
+			else
+			{
+				CopyTextureToGPU(tex, (const uint8_t*)textureData);
+			}
+			return;
+		}
 
 		uint32_t size = tex->width * tex->height * bytesPerPixel;
 
@@ -567,13 +680,26 @@ X86_OVERRIDE_FUNC(sub_40B363)
 		UnlockTextureRect(g_currentTextureRect);
 	}
 }
-#endif // HEROES-TODO
 
 
 // Always use guest size, a smaller host size overflow the buffer and corrupt memory.
 static uint32_t ComputeTexturePitch(GuestTexture* texture)
 {
-	return (texture->g_width * RenderFormatSize(texture->format) + PITCH_ALIGNMENT - 1) & ~(PITCH_ALIGNMENT - 1);
+	// Heroes fix: use the larger of the host and the Xbox bytes per pixel. The game writes rows in its own (Xbox)
+	// format; if the host format is smaller (crash 19: a 720x480 LIN_A8R8G8B8 movie texture created as R8_UNORM),
+	// a host-sized buffer is overrun every frame and the physical heap gets corrupted.
+	const auto xboxFormat = GetXboxPixelContainerFormat(texture->guestResource.Format);
+	const uint32_t hostBytes = RenderFormatSize(texture->format);
+	const uint32_t xboxBytes = (XBFormatBitsPerPixel(xboxFormat) + 7) / 8;
+
+	// Heroes fix (streaked attract movie): for LINEAR textures return the pitch a real Xbox returns, width * bpp
+	// rounded up to 64 bytes (D3D's linear texture pitch alignment). Sofdec writes the attract movie with
+	// 720 * 4 = 2880-byte rows regardless of the pitch it is given; the host's 256-byte alignment (3072) made every
+	// row land in the wrong place. The upload reads with this pitch and repacks rows for the GPU.
+	if (FormatIsLinear(xboxFormat))
+		return (texture->g_width * std::max(hostBytes, xboxBytes) + 63) & ~63u;
+
+	return (texture->g_width * std::max(hostBytes, xboxBytes) + PITCH_ALIGNMENT - 1) & ~(PITCH_ALIGNMENT - 1);
 }
 
 static void LockTextureRect(GuestTexture* texture, int32_t level, GuestLockedRect* lockedRect, RECT* pRect, uint32_t flags)
@@ -597,25 +723,32 @@ static GuestTexture* CreateTexture_(uint32_t width, uint32_t height, uint32_t de
 }
 
 
-// CreateTexture
-#if 0 // HEROES-TODO: Shadow address(es) sub_2DFE20 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_2DFE20);
-X86_OVERRIDE_FUNC(sub_2DFE20)
+// rwD3D8 raster texture creation: replace the texture RenderWare builds with a host GuestTexture, like Shadow's
+// sub_2DFE20. The other texture hooks (RasterUnlock 0x2B6E20, XGSwizzleRect 0x35E848, NativeTextureRead 0x2B8920)
+// treat the raster's texture as a GuestTexture, so without this one they wrote pixel data through garbage pointers
+// (crash 14: host heap corruption + upload of a texture with no GPU resource).
+// Heroes differs from Shadow in registers (Ghidra 2026-11-30, same body otherwise):
+//   Shadow sub_2DFE20: ecx = RwRaster*, eax = struct with mip count at +0x13, D3D format = stack arg, ret 4
+//   Heroes sub_2B7430: edx = RwRaster*, ecx = struct with mip count at +0x13, D3D format = eax, plain ret
+// @address 0x2B7430
+// @original sub_2B7430 (Shadow sub_2DFE20)
+// @status equivalent (host texture instead of the guest one)
+// @tested boot only
+X86_FUNC_IMPL(__imp__sub_2B7430);
+X86_OVERRIDE_FUNC(sub_2B7430)
 {
-	RwRaster* info = (RwRaster*)g_memory.Translate(ctx.ecx.u32);
-	uint8_t level = X86_LOAD_U8(ctx.eax.u32 + 19);
+	RwRaster* info = (RwRaster*)g_memory.Translate(ctx.edx.u32);
+	uint8_t level = X86_LOAD_U8(ctx.ecx.u32 + 0x13);
 	const uint32_t usage = (info->cType & 0xFF) == rwRASTERTYPECAMERATEXTURE ? 1 : 0;
+	X_D3DFORMAT format = (X_D3DFORMAT)ctx.eax.u32;
 
-
-	X_D3DFORMAT format = (X_D3DFORMAT)X86_LOAD_U32(ctx.esp.u32 + 4);
-	__imp__sub_2DFE20(ctx, base);
+	__imp__sub_2B7430(ctx, base);
 
 	if (ctx.eax.u32 != 0)
 	{
-		//RwRaster* rwM = (RwRaster*)g_memory.Translate(second);
 		XD3DResource* texture = (XD3DResource*)(g_memory.Translate(ctx.eax.u32));
-
 		X_D3DRESOURCETYPE textureType = GetXboxTextureType((X_D3DResource*)texture);
+
 
 		auto newTex = CreateTexture(info->width, info->height, 1, level, usage, format, textureType);
 
@@ -625,11 +758,12 @@ X86_OVERRIDE_FUNC(sub_2DFE20)
 		newTex->guestResource.Lock = texture->Lock;
 		newTex->guestResource.Size = texture->Size;
 
-		g_userHeap.Free(g_memory.Translate(ctx.eax.u32)); // free the original texture memory as it's not needed anymore 
+		// Unlike Shadow, don't free the original header: in Heroes it is an entry inside a RenderWare freelist block
+		// (allocated through [0x6338E4]), not a heap block of its own, so g_userHeap.Free would corrupt the heap.
+		// It stays allocated (20 bytes per texture).
 		ctx.eax.u32 = g_memory.MapVirtual(newTex);
 	}
 }
-#endif // HEROES-TODO
 
 
 extern GuestTexture* g_texturesPSDef[4];
@@ -648,7 +782,6 @@ void SetTexture(uint32_t stage, GuestTexture* texture)
 }
 
 GUEST_FUNCTION_HOOK_STDCALL(sub_32BF60, SetTexture);
-#if 0 // HEROES-TODO: Shadow address(es) sub_3DD710, sub_3DD810 not matched in Heroes yet (docs/shadow-matches.md)
-GUEST_FUNCTION_HOOK_STDCALL(sub_3DD710, CreateTexture_); //not used for 2D stuff at least.
-GUEST_FUNCTION_HOOK_STDCALL(sub_3DD810, LockTextureRect); //todo cube version?
-#endif // HEROES-TODO
+// Heroes: sub_338930 = Shadow sub_3DD710, sub_338A30 = Shadow sub_3DD810 (same decompiled bodies, Ghidra 2026-11-29)
+GUEST_FUNCTION_HOOK_STDCALL(sub_338930, CreateTexture_); //not used for 2D stuff at least.
+GUEST_FUNCTION_HOOK_STDCALL(sub_338A30, LockTextureRect); //todo cube version?

@@ -135,6 +135,12 @@ GuestThreadContext::GuestThreadContext(GuestThreadParams params)
 
 	*(uint32_t*)(NewPcr + 0x30) = NPX_STATE_NOT_LOADED;
 
+	// Heroes fix (crash 17): NtTib.ExceptionList (fs:[0], the head of the SEH frame chain) must start as
+	// EXCEPTION_CHAIN_END (0xFFFFFFFF), like the Xbox kernel sets it. The memset above left it 0, and the C runtime's
+	// _setjmp3 (sub_323444, used by the game through sub_295050) treats any value other than -1 as a frame and reads
+	// [fs:[0] + 0xC] -> guest address 0xC.
+	*(uint32_t*)(XbTib + 0x00) = 0xFFFFFFFF;
+
 	xbox::addr_xt StackBaseAddr = reinterpret_cast<xbox::addr_xt>(eThread->Tcb.StackBase);
 
 	uint32_t AdjustedStackBase = StackBaseAddr - sizeof(FX_SAVE_AREA);
@@ -206,6 +212,11 @@ GuestThreadContext::GuestThreadContext(GuestThreadParams params)
 	x86Context.eflags.rare = 0x202; // IF=1, reserved bit 1=1
 
 	// Floating point control
+	// Heroes fix (crash 11): the memset above also zeroed the x87 tag word, which means "all 8 registers in use".
+	// A real CPU starts with all registers empty (tag 3). The recompiled code assumes an empty x87 stack at
+	// function entry (X87_ASSUME_DEPTH), so a zeroed tag word broke that assumption on every guest thread and
+	// could send optimized code into a wild jump. X87FPU{} = the struct's default values (tags empty, top 0).
+	x86Context.fpu = X87FPU{};
 	x86Context.fpu.cw = 0x037F;
 	x86Context.mxcsr = 0x1F80;
 	x86Context.kpcr_ptr = g_memory.MapVirtual(thread);

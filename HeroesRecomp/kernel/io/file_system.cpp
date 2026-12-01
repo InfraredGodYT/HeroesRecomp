@@ -420,6 +420,35 @@ uint32_t XSetFilePointerEx_r(FileHandle* hFile, int32_t lDistanceToMove, LARGE_I
 	return TRUE;
 }
 
+// Heroes fix: SetFilePointerEx's distance is a LARGE_INTEGER passed by value, i.e. two stack slots (low, high).
+// XSetFilePointerEx_r above takes it as one int32_t, so newPos/method were read one slot early and the hook popped
+// 0x10 instead of the original's `ret 0x14` (found by tools/xbe_tools/hook_abi_audit.py). Same logic, 64-bit distance.
+// @address 0x275847
+// @original sub_275847 (SetFilePointerEx, Shadow sub_2AE331)
+// @status equivalent
+// @tested audit only
+uint32_t XSetFilePointerEx_Heroes(FileHandle* hFile, uint32_t distanceLow, int32_t distanceHigh, LARGE_INTEGER* lpNewFilePointer, uint32_t dwMoveMethod)
+{
+	const int64_t distance = (int64_t(distanceHigh) << 32) | distanceLow;
+	std::fstream::seekdir streamSeekDir = {};
+	switch (dwMoveMethod)
+	{
+	case FILE_BEGIN: streamSeekDir = std::ios::beg; break;
+	case FILE_CURRENT: streamSeekDir = std::ios::cur; break;
+	case FILE_END: streamSeekDir = std::ios::end; break;
+	default: assert(false && "Unknown move method."); break;
+	}
+
+	hFile->stream.clear();
+	hFile->stream.seekg(distance, streamSeekDir);
+	if (hFile->stream.bad())
+		return FALSE;
+
+	if (lpNewFilePointer != nullptr)
+		lpNewFilePointer->QuadPart = hFile->stream.tellg();
+	return TRUE;
+}
+
 uint32_t XWriteFile_r(FileHandle* hFile, const void* lpBuffer, uint32_t nNumberOfBytesToWrite, uint32_t* lpNumberOfBytesWritten, void* lpOverlapped)
 {
 	assert(lpOverlapped == nullptr && "Overlapped not implemented.");
@@ -597,16 +626,16 @@ X86_OVERRIDE_FUNC(sub_2AEC9A)
 
 GUEST_FUNCTION_HOOK_STDCALL(sub_2759AF, XCreateFile_r);
 GUEST_FUNCTION_HOOK_STDCALL(sub_275506, XReadFile_r);
-#if 0 // HEROES-TODO: Shadow address(es) sub_2AE0DD, sub_2AE45E, sub_2AE420 not matched in Heroes yet (docs/shadow-matches.md)
-GUEST_FUNCTION_HOOK_STDCALL(sub_2AE0DD, XWriteFile_r);
-GUEST_FUNCTION_HOOK_STDCALL(sub_2AE45E, XGetFileSize_r);
-GUEST_FUNCTION_HOOK_STDCALL(sub_2AE420, XGetFileSizeEx_r);
-#endif // HEROES-TODO
+// Heroes (2026-11-30): the rest of the XAPI file API, so every call on a host file handle goes through the host
+// (only CreateFile/ReadFile/SetFilePointer/FindNextFile were hooked: a half-hooked API, see crash 14 notes).
+// Identified by the kernel imports each one calls (NtWriteFile / NtQueryInformationFile / NtQueryDirectoryFile) and
+// their position next to ReadFile/SetFilePointer, matching Shadow's order (docs/shadow-matches.md CHECK candidates).
+GUEST_FUNCTION_HOOK_STDCALL(sub_2755F3, XWriteFile_r);      // Shadow sub_2AE0DD; calls NtWriteFile
+GUEST_FUNCTION_HOOK_STDCALL(sub_275974, XGetFileSize_r);    // Shadow sub_2AE45E; GetFileSize -> GetFileSizeEx
+GUEST_FUNCTION_HOOK_STDCALL(sub_275936, XGetFileSizeEx_r);  // Shadow sub_2AE420; NtQueryInformationFile(class 0x22)
 GUEST_FUNCTION_HOOK_STDCALL(sub_27574D, XSetFilePointer_r);
-#if 0 // HEROES-TODO: Shadow address(es) sub_2AE331, sub_2AD93C not matched in Heroes yet (docs/shadow-matches.md)
-GUEST_FUNCTION_HOOK_STDCALL(sub_2AE331, XSetFilePointerEx_r);
-GUEST_FUNCTION_HOOK_STDCALL(sub_2AD93C, XFindFirstFile);
-#endif // HEROES-TODO
+GUEST_FUNCTION_HOOK_STDCALL(sub_275847, XSetFilePointerEx_Heroes); // Shadow sub_2AE331; NtQueryInformationFile + NtSetInformationFile
+GUEST_FUNCTION_HOOK_STDCALL(sub_27A3A1, XFindFirstFile);      // Shadow sub_2AD93C; NtOpenFile + NtQueryDirectoryFile (pairs with FindNextFile)
 GUEST_FUNCTION_HOOK_STDCALL(sub_27A4AE, XFindNextFile);
 
 // save file stuff (fake U partition)

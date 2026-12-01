@@ -4,7 +4,9 @@
 // (IoCreateDevice). The host's file system serves the game's drives itself, so ShadowRecomp makes them report
 // success without touching any device. Heroes ran the original code instead (the IoCreateDevice stub showed up
 // in the first log). Found by tools/xbe_tools/sdk_audit.py, 2026-11-29.
-// Shadow's 4th drive hook (sub_2B0164, T:/U: mapping via "t:\$u\") has no counterpart in Heroes' XDK 5659.
+// All four of Shadow's drive hooks are needed together: with XMountUtilityDrive reporting success, the game goes
+// on to map T:/U: (Heroes sub_279D56 = Shadow sub_2B0164) and crashed there (2026-11-29). An earlier byte search
+// for its "t:\$u\" string was broken by shell escaping and wrongly concluded Heroes didn't have it.
 
 #include <kernel/function.h>
 
@@ -37,6 +39,16 @@ uint32_t Heroes_XMountUtilityDrive(uint32_t /*formatClusterSize*/)
 	return 1;
 }
 
+// @address 0x279D56
+// @original sub_279D56 (T:/U: drive mapping from XeImageFileName via "t:\$u\"; Shadow sub_2B0164, same locals and strings)
+// @status stub (returns TRUE, as in ShadowRecomp; the host's file system provides T:/U:)
+// @tested builds only
+uint32_t Heroes_MapTitleDrives()
+{
+	return 1;
+}
+
+GUEST_FUNCTION_HOOK(sub_279D56, Heroes_MapTitleDrives);
 GUEST_FUNCTION_HOOK_STDCALL(sub_27ACCC, Heroes_TryOpenVolume);
 GUEST_FUNCTION_HOOK_STDCALL(sub_27A992, Heroes_MapLetterToDirectory);
 GUEST_FUNCTION_HOOK_STDCALL(sub_2794E0, Heroes_XMountUtilityDrive);

@@ -238,3 +238,205 @@ The installer used Shadow Recompiled's own branding: an edited official Shadow r
   - Every one decodes without warnings in XboxRecomp2.
   - Discovery from known entry points: 2,591 → 3,144.
   - Not added: candidates referenced only from `.text` (mostly switch jump tables) or from unaligned slots (coincidences).
+
+## 2026-11-29: Crash 8 (regression) and system settings
+
+- **Crash 8 happened earlier than crash 7.**
+  - **Cause:** I ported 3 of Shadow's 4 XAPI drive hooks. With `XMountUtilityDrive` now reporting success, startup went on into the 4th, the T:/U: mapping (`sub_279D56` = Shadow `sub_2B0164`), which was still unhooked. Its D: symlink query (`sub_279940`) then crashed.
+  - **Fix:** a success stub, as in Shadow.
+  - **Lessons:**
+    - hooks that belong together must be ported as a group
+    - a byte search for `"t:\$u\"` had been broken by shell escaping, so "not found" was wrong. Run searches from Python scripts, not shell-quoted one-liners, or verify a negative some other way (here, the Ghidra decompile shows the string).
+- **`ExQueryNonVolatileSetting`:** Heroes asks for `XC_LANGUAGE` (7), `XC_VIDEO` (8), `XC_P_CONTROL_GAMES` (0xA) and `XC_FACTORY_AV_REGION` (0x103). The host used to answer "not found".
+  - It now answers like a default NTSC-U console: video 0, parental 0, AV region `0x00400100`.
+  - The language follows the host's Language option (`ELanguage` = Xbox codes 1–6).
+
+## 2026-11-29: Crash 9, RenderWare init failed (partly replaced graphics)
+
+- **The crash:** `sub_69A00` (RenderWare skeleton `main`) crashed in its epilogue with `ebp = 0`. That's a side effect.
+- **The real problem:** the RW event handler `sub_67970(0xD)`, i.e. RenderWare init (`sub_67A80`), **failed**. Its steps: RwEngineInit → plugins → RwEngineOpen → RwEngineStart. So `main` ran terminate and returned, which an Xbox game never does.
+- **Likely cause:** the D3D group was partly replaced. Device creation was hooked; surface creation and other D3D functions still ran the SDK's originals.
+- **Re-enabled after side-by-side Ghidra checks** (same body in both games):
+
+| Area | Shadow → Heroes |
+|---|---|
+| D3D surface create | `3DA0A0` → `335360` |
+| D3D | `3D5140` → `330400` |
+| DrawPrimitive | `3DC150` → `337410` |
+| Swap/Present | `3DD560` → `338780` |
+| present interval | `2DDC00` → `2AD860` (byte pattern; one of the 14 "merged after ret" functions) |
+| pixel shader | `3DC790` → `337A50` |
+| textures | `2DF870` → `2B6E20`, `40B363` → `35E848`, `3DD710` → `338930`, `3DD810` → `338A30` |
+| dynamic VB pool | `2E67D0` → `2B2710` (Shadow global `0x55F8F0` → Heroes `0x611E40`) |
+
+- **Still off:**
+  - `2E6750`: leftover debugging, does nothing.
+  - `2ED0D0`, `2DFE20`: RW changed between versions (different length/convention). Need hand-porting if textures misbehave.
+  - `2C51C0`: no counterpart found.
+  - midasm hooks `ClearWithQuads`, `RasterRenderQuad`, `_XbSubmitNode`, `DestructResource`, `UpdateSDLEvents`
+
+## 2026-11-30: Crash 10, RwEngineOpen fails (diagnosed with logging hooks)
+
+- **Temporary logging hooks** (`heroes/diag_rw_init.cpp`) showed: `RwEngineInit` → 1, plugin events OK, **`RwEngineOpen` → 0**.
+- **The failing path:** RwEngineOpen → `sub_2A2BE0` → the RW D3D8 driver's system function (`0x2AE130`, pointer at `.data:0x53CF24`), request 0 = open → `sub_2AD280` (XBOXDeviceSystemOpen). That compares the requested video mode with each mode from the host's synthetic `EnumAdapterModes`.
+- **Shadow hits the same thing and patches it** in its config:
+  - removes the width/height `JNZ`s
+  - bans the rest of the comparison, so the host's first mode is accepted
+- **Lesson:** Shadow's `[fixes]` (`invalid_instructions`, `banned_addresses`) are fixes for **shared SDK/RW code** too, not only Shadow addresses. Dropping them all was a mistake, like excluding all of `patches/`. `tools/xbe_tools/port_fixes.py` finds Heroes equivalents by masked byte context.
+- **Ported** (each compared byte for byte):
+
+| Fix | Shadow → Heroes |
+|---|---|
+| D3D device-creation infinite loops | `3D5A6A` → `330D2A`, `3D47BA` → `32FA7A` |
+| entry-point hardware access (24 bytes) | `2AFB53` → `27972B`, plus the entry `functions` entry (size 0x72) |
+| driver-open mode check | `2DD6B3`/`2DD6BC` → `2AD308`/`2AD311`; ban `2DD6D3–2DD716` → `2AD328–2AD364` |
+| `UpdateSDLEventsMidAsmHook` (host window/input loop) | `2AFBBC` → `279794` (entry + 0x69) |
+
+- **Also fixed:**
+  - `0x2AE130` had been added (crash-6 batch) with a size that swallowed its 20-entry **jump table**. It now has size 0x280 and a `[[switch]]` (`jmp` at `0x2AE141`, table `0x2AE3B0`).
+  - My earlier "all 53 decode cleanly" check was broken. Rechecked properly: 3 of 109 `[fixes] functions` had warnings (`0x20026`, `0xA0003`, `0x1F0002`; round numbers, not functions) and were removed.
+- **Not ported yet** (Shadow config):
+  - "XboxSignature flag on RenderState" (2 × 13 bytes)
+  - XGraphics variables ban
+  - 8 jump tables mid-function in the CRT area
+  - `0x35E884`–`0x35ED1F`, `0x365DE0`–`0x36629F`, `0x362304`–`0x36279F`
+  - Shadow's `[fixes] functions` list (215 entries)
+
+## 2026-11-30: Crash 11, wild jump in RwEngineStart (and a better method)
+Symptom: access violation in `sub_334270` (D3D texture-transform update, = Shadow `0x3D8FB0`) during `RwEngineStart`, no `.dmp`.
+The host RIP was mid-instruction: a wild jump, not a bad load.
+
+Three separate problems, found in order:
+1. **Zeroed x87 state on every guest thread** (`cpu/guest_thread.cpp`, upstream bug, still in upstream).
+   `memset(&x86Context, 0, ...)` set all 8 x87 tags to 0 ("in use"); a real CPU starts with them empty (3).
+   The generated code assumes an empty x87 stack at function entry (`X87_ASSUME_DEPTH`), so every thread broke
+   that from the start. Fix: `x86Context.fpu = X87FPU{}` after the memset. Found with `HEROES_X87_ASSUME_CHECK`.
+2. **D3D dirty flags polluted by the import table**. D3D `SetRenderState` (Heroes `0x32D751`, Shadow `0x3D2481`)
+   ORs `[esi*4+0x386708]` into the dirty-flags word `0x33B798`. `0x386708` is the kernel import thunk table
+   (entries `0x80000000|ordinal`), which the host fills with its own values, so garbage bits mark D3D state dirty and
+   update functions run on nonsense state. Shadow removes the instruction (`invalid_instructions`, 13 bytes); now
+   ported. Shadow's other "XboxSignature" patch (`0x32107F`) is Shadow game code with no Heroes counterpart.
+3. `sub_334270` then switched on an out-of-range index (`ebx` no longer 0 → texture-transform path with flags 0).
+   With `debug = false` the switch `default` is `X86_UNREACHABLE()`, so clang jumped through its own table into garbage.
+
+Method changes (do these before guessing next time):
+- `[main] debug = true` in `recompConfig.toml` during bring-up (XboxRecomp2 docs: "enable till game stable").
+  Unhandled switch indexes and missing functions then abort with a message naming the address.
+- `trust_callee_returns = false` (docs default; Shadow used true). Wrong trust corrupts ESP/registers silently.
+- `heroes/crash_logger.cpp`: vectored handler that logs the guest address of an access violation and the guest
+  registers (it tries each host register as `&ctx`). Safe probes use `VirtualQuery`: clang-cl's `__try` doesn't catch
+  hardware faults in the same function without async exceptions.
+- `-DHEROES_X87_ASSUME_CHECK=ON` (CMake): checks the recompiler's x87 depth assumptions at runtime and logs
+  `x87 stack depth assumption failed in sub_X (generated line N)`. Slower; turn off once stable.
+- `xboxrecomp2.exe stats <config>` with debug on lists functions cut short (OverlappingInstruction,
+  UnsupportedControlFlow, unrecognised instructions). Almost all are data decoded as code (0 callers). Real ones:
+  - `sub_3221A0` (+ code near `0x322BF2`): MMX (`paddusw`, `pmullw`, `pavgw`, ...) the recompiler can't translate,
+    probably the Sofdec movie decoder. Will matter for FMVs.
+  - `0x27BDE4`: writes the GDT (`sgdt`, far jump). Shadow's copy (`0x2B18FC`) isn't handled either; likely unused.
+
+## 2026-11-30: Crash 12, wrong calling convention on the RtlCreateHeap hook
+Debug mode reported `Unhandled switch index at 0x33163B: 86`: D3D `SetRenderTarget` got a depth buffer whose format
+byte was 0x80. Traced back: CreateDevice's present parameters had BackBufferFormat 0 / AutoDepthStencilFormat 0x80,
+because `main()` (sub_69A00) passed RenderWare a pointer 0x18 bytes below its settings block.
+- Logging guest ESP around each RW event showed event 0x10 returning with ESP 0x18 too low and EBP = 0.
+- Cause: `HeapCreate` (sub_278152) calls `RtlCreateHeap` (sub_276C91, 6 args, `ret 0x18`) and then pops ESI/EBP.
+  Upstream hooks it with the cdecl `GUEST_FUNCTION_HOOK`, which leaves the 6 arguments on the stack. Shadow's
+  callers restore ESP from EBP, so it never showed there. Fix: `GUEST_FUNCTION_HOOK_STDCALL`.
+- New check: `tools/xbe_tools/hook_abi_audit.py` compares every active hook's popped bytes (from the macro and the
+  host signature) with the original's `ret N`. All other 96 hooks match (2026-11-30).
+
+## 2026-11-30: Crash 13, untranslated D3D render-state handler (and 31 more data-only functions)
+Indirect call to guest 0x32DF10 from SetRenderState (sub_32D720): complex render states (index >= 0x88) go through
+the handler table at 0x339948; 3 of its 30 handlers were never translated (0x32DF10, 0x32D9F0, 0x32ED70).
+The 2026-11-28 sweep only kept pointers to functions Ghidra had marked, and Ghidra hadn't marked these.
+New sweep (no Ghidra-label requirement): targets in code_pointers.txt that are not translated, not a known `loc_`
+label, start right after ret/int3/nop, and disassemble cleanly (`tools/ghidra_scripts/FuncSize.java`). 32 functions
+added to `[fixes] functions`, mostly 0x23-byte vtable stubs in game code. 0x12078 was rejected (int3 padding).
+Still open from that list: .text->.text pointers into the CRT string functions (0x27C5C0, 0x27C748; memmove is hooked).
+
+## 2026-11-30: Crash 14, half-ported texture hooks (and the half-hooked file API)
+RenderWare init now completes. Right after, two host threads crashed together: the render thread uploading a
+texture with a null GPU resource (`CopyDynamicTextureToGPU`), and the main thread inside o1heap (free list corrupted).
+- Cause: Shadow replaces every texture RenderWare creates with a host `GuestTexture` (Shadow sub_2DFE20). The other
+  texture hooks (RasterUnlock 0x2B6E20, XGSwizzleRect 0x35E848) rely on that, but the creation hook was still
+  `#if 0` (unmatched). They treated a 20-byte Xbox texture header as a GuestTexture: pixel data was copied through a
+  garbage `mappedMemory` pointer into the host heap, and an upload was queued for a texture with no GPU resource.
+- Heroes' version is sub_2B7430 (found through its only call to XGSetTextureHeader, 0x35F8CA). Same body, different
+  registers: raster in EDX, mip-count struct in ECX, format in EAX, plain ret (Shadow: ECX, EAX, stack arg, ret 4).
+  The hook was rewritten for Heroes' registers.
+- Also ported in the same group: rwD3D8NativeTextureRead (Heroes sub_2B8920 = Shadow sub_2ED0D0), which uploads TXD
+  textures. Reads RwTexture** from the stack argument instead of Shadow's post-call ECX.
+- The same "half a subsystem" pattern existed in the file API: CreateFile/ReadFile/SetFilePointer/FindNextFile were
+  hooked, WriteFile/GetFileSize/GetFileSizeEx/SetFilePointerEx/FindFirstFile weren't. Identified by the kernel imports
+  they call (NtWriteFile 0x38662C, NtQueryInformationFile 0x386634, NtQueryDirectoryFile 0x3866C4 slots) and enabled.
+- New: `kernel/heap.cpp` heap check (kHeroesHeapCheck): tracks live blocks, logs and skips frees of unknown pointers,
+  runs o1heap's invariant check after each operation. Also fixed FreeBlock(NULL) freeing the guest memory base.
+- `tools/xbe_tools/minidump.py --thread <id>` shows any thread's backtrace (the dump has all threads).
+- Lesson (again, see crash 9): when porting a hook, port its whole group. Remaining `#if 0` groups were reviewed
+  2026-11-30; the rest are Shadow-only features or functions Heroes doesn't have.
+
+## 2026-11-30: Crash 15, CRI file cache hits the C runtime's 512-stream limit
+After crash 14's fixes the game reached the sound bank loader (sub_26B220) and read a field of a NULL file buffer.
+- The log showed 3,375 `Failed to open ... errno 24 (Too many open files)`. CRI's file cache (`wxfic_cache_file`,
+  callback sub_2F6370 of the directory walker sub_2FA1D0) opens every file on the disc at startup and keeps the
+  handles. Each guest handle is a host std::fstream, and the MSVC runtime allows 512 open streams by default.
+- Fix: `heroes/file_limits.cpp` raises it with `_setmaxstdio(8192)` before main.
+- Also: `XSetFilePointerEx_r` (upstream) took the LARGE_INTEGER distance as one int32, so arguments after it were read
+  one slot early and the hook popped 0x10 instead of 0x14. Heroes wrapper `XSetFilePointerEx_Heroes` (64-bit distance).
+  Found by hook_abi_audit.py right after enabling the file-API hooks.
+Result: init completes, sound banks and the SEGA logo load, the main loop (event 0x12) starts its first frame.
+
+Crash 15b: first frame calls guest 0x2D56D0 (a `jmp [0x638380]` thunk) that was never translated. It is installed as a
+function pointer by code (`mov [mem], imm`), so the data-section sweep couldn't see it. New sweep over immediates in the
+generated code (stored/pushed values that point at untranslated code right after ret/int3/nop): 0x2D56D0 and 0x27BD8A
+added; the other hits were constants or data.
+
+## 2026-11-30: Crashes 16-18 (first frame)
+- **16, GPU device lost** (D3D12 `0x887A0005`, Vulkan `VK_ERROR_DEVICE_LOST` too, so not backend-specific). Bisected
+  with temporary env switches (`HEROES_SKIP_TXD_UPLOAD`, `HEROES_SKIP_DYNAMIC_UPLOAD`): the dynamic upload path
+  (RasterUnlock + XGSwizzleRect -> CopyDynamicTextureToGPU, Shadow's FMV path) got a 512x512 **P8** texture. It sized
+  rows from the 8-bit source but described the copy as 32-bit texels, so the GPU read 4x past the upload buffer.
+  Fix: the XGSwizzleRect hook sends formats that need conversion (or whose bytes/pixel differ from the host texture) to
+  CopyTextureToGPU, which unswizzles and converts palettes; the dynamic path now refuses (logs) mismatched formats.
+- **17, `_setjmp3` read guest 0xC**: NtTib.ExceptionList (fs:[0]) started as 0 instead of EXCEPTION_CHAIN_END
+  (0xFFFFFFFF). Fixed in `cpu/guest_thread.cpp` (upstream bug, like the zeroed x87 tags in crash 11).
+- Not a bug: `font/a_euascii15.met` / `a_euascii.txt` "file does not exist". The font loader probes 00..15 and only
+  00..02 exist on the disc.
+- **18, DSOUND read guest 0x12** on a CRI thread: CRI's ADX player called the IDirectSoundBuffer_SetCurrentPosition
+  wrapper (Heroes 0x33F3CC, unhooked), whose Xbox internals ran on a host buffer. Shadow's SetCurrentPosition and
+  Unlock hooks were never matched. Matched by bytes: SetCurrentPosition 0x33F3CC (= Shadow 0x3E4258), Unlock 0x33E6D8
+  (= Shadow 0x3E34B8, `xor eax,eax; ret 0x14`). Shadow's SetMixBinVolumes has no Heroes counterpart.
+  New check: scan for library functions called from outside the library that aren't hooked (DSOUND: the rest are
+  DoWork-style globals, a wrapper to a hooked internal, and IDirectSound_Release at shutdown, noted for later; D3D: the
+  25 unhooked ones are unhooked in Shadow too, or Shadow-only patches).
+
+## 2026-12-01: Timing, input, intro movie
+- **Too fast**: Heroes advances one fixed step per frame and relies on Present waiting for the 60 Hz vblank. The host
+  only blocked when the swap chain queue was full (startup ran at 800-1200 presents/s). `D3DDevice_Swap` now paces
+  Heroes to 60 Hz with the host FramePacer (loading screens were already paced). Higher FPS = opt-in later.
+- **No input**: Heroes polls with XGetDeviceChanges -> XInputOpen/XInputGetCapabilities -> XInputGetState. Only
+  GetState was hooked (Shadow replaces its own handle-table function instead, Shadow sub_2AAC20, which Heroes doesn't
+  have). `heroes/xinput_ports.cpp` replaces the five XPP functions; handle = port + 1, as the host's GetState expects.
+- **Black intro movie** (three host bugs):
+  1. `ConvertFormat` had no entry for X_D3DFMT_LIN_A8R8G8B8 (0x12) -> R8_UNORM; the lock buffer was 1/4 the size the
+     game wrote into (physical heap corruption). Mapped to B8G8R8A8; unmapped formats are now logged.
+  2. Linear textures never go through XGSwizzleRect, so nothing uploaded them. RasterUnlock hook now uploads linear
+     textures. Lock buffers are sized with max(host, Xbox) bytes per pixel.
+  3. `ProcSetTexture` computed the linear-texture coordinate scale before storing the new texture, so the movie got
+     the previous texture's scale (1) and clamped to its edge (one line at the top). Store first, then compute.
+- **Streaked attract movie**: dumped the uploaded frames (they were already streaked) and re-read the raw lock buffer
+  with candidate pitches offline: 2880 (720*4, Xbox linear pitch, 64-byte aligned) fits, the host returned 3072
+  (256-byte aligned). The attract movie writes with the Xbox pitch regardless of what LockRect returns. LockRect now
+  returns the Xbox linear pitch for linear textures. Ruled out on the way: untranslated MMX (never executed), the
+  MMX helpers (checked), `optimize_mmx` (off gave identical output).
+- Never send keyboard input to the owner's desktop from a script; capture only the game window (PrintWindow).
+- **Invisible dialog text**: the fonts are 256x256 P8 textures decoded from PNG at runtime. Two host issues:
+  1. P8 is converted to 32-bit at upload with "the palette locked last" (`g_currentPaletteData`). Now per raster:
+     RasterLockPalette records each raster's palette, RasterUnlockPalette (0x2B7030, newly hooked) re-uploads.
+  2. (the actual cause) My crash-16 routing sent P8 uploads to `CopyTextureToGPU`, which reads the texture's guest
+     `Data`. But the lock handed out the host buffer, so the swizzled pixels only exist at XGSwizzleRect's destination;
+     the guest Data was stale. `CopyTextureToGPU` now takes a source pointer; the XGSwizzleRect hook converts from its
+     destination and keeps a copy in mappedMemory for later palette re-uploads.
+  Found by dumping the converted upload (a repeating block pattern instead of glyphs).
+- Open (cosmetic): a thin vertical line before the lowercase "y" in "your" in the save dialog. Probably a neighbouring
+  glyph sampled at the quad edge (bilinear, 1080p vs 480p). Compare with xemu before changing anything.

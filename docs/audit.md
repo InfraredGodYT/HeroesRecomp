@@ -39,7 +39,8 @@ Also: **Shadow's `patches/` with hooks in shared code**, meaning functions that 
 
 ### Results (2026-11-29)
 - **Heap:** `RtlDestroyHeap` (crash 7) and `RtlSizeHeap` (found before it crashed) were hooked. `HeapCreate`, `GetProcessHeap` and the alloc/free wrappers only reach hooked functions.
-- **XAPI drives:** `TryOpenVolume`, `MapLetterToDirectory` and `XMountUtilityDrive` were ported as success stubs, like Shadow's. They're what called our `IoCreateDevice` stub.
+- **XAPI drives:** `TryOpenVolume`, `MapLetterToDirectory`, `XMountUtilityDrive` and the T:/U: mapping (`0x279D56`) were ported as success stubs, like Shadow's. They're what called our `IoCreateDevice` stub.
+  - **Lesson:** hooks that belong together must be ported together. Porting 3 of the 4 made the game reach the 4th unhooked, and it crashed earlier than before.
 - **Thread safety:** the original Xbox has one core; the recomp runs threads in parallel. Ported Shadow's locks for:
   - RW frame dirty list
   - RW camera begin/end
@@ -52,7 +53,6 @@ Also: **Shadow's `patches/` with hooks in shared code**, meaning functions that 
   - Shadow's debug-print stubs, `RwSetTextureName` debugging, `RwTextureRead` pass-through, the frustum-test log
   - widescreen (Phase 4)
   - `shadow.one` textures (Shadow content)
-  - Shadow's T:/U: drive mapping (no counterpart in XDK 5659)
 - **Still to review:** UNMATCHED entry points in D3D (17), DSOUND (11), the RW glue areas `0x2B2000`–`0x2B7000` / `0x323000`–`0x324000` (42) and XPP (5).
   - XAPI file functions are fine: the host's `XCreateFile` returns kernel `FileHandle` objects that its `Nt*` file imports understand.
   - The C runtime helpers (`sprintf`, string and memory functions) don't touch replaced state.

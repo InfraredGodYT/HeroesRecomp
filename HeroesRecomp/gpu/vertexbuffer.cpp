@@ -70,17 +70,16 @@ X86_OVERRIDE_FUNC(sub_2E6750)
 //CreateAndGetVertexBuffer
 // As explained above, RW has its own dynamic pool for dynamc Vertex Buffer,
 // Those cannot be cached, so grab them here for upload later.
-#if 0 // HEROES-TODO: Shadow address(es) sub_2E67D0 not matched in Heroes yet (docs/shadow-matches.md)
-X86_FUNC_IMPL(__imp__sub_2E67D0);
-X86_OVERRIDE_FUNC(sub_2E67D0)
+// Heroes: sub_2B2710 = Shadow sub_2E67D0 (same decompiled bodies, Ghidra 2026-11-29)
+X86_FUNC_IMPL(__imp__sub_2B2710);
+X86_OVERRIDE_FUNC(sub_2B2710)
 {
-	__imp__sub_2E67D0(ctx, base);
+	__imp__sub_2B2710(ctx, base);
 
-	auto resource = X86_LOAD_U32(0x55F8F0);
+	auto resource = X86_LOAD_U32(0x611E40);
 	if (resource)
 		g_dynamicVertexBuffers.insert((GuestBuffer*)(base + resource));
 }
-#endif // HEROES-TODO
 
 bool IsDynamicVertexBuffer(GuestBuffer* buffer)
 {
