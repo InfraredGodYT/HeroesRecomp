@@ -440,3 +440,64 @@ added; the other hits were constants or data.
   Found by dumping the converted upload (a repeating block pattern instead of glyphs).
 - Open (cosmetic): a thin vertical line before the lowercase "y" in "your" in the save dialog. Probably a neighbouring
   glyph sampled at the quad edge (bilinear, 1080p vs 480p). Compare with xemu before changing anything.
+
+## 2026-12-01: Story select and Seaside Hill load (owner test)
+- **Crash loading Seaside Hill**: indirect call to untranslated 0xA7240 (stage setup sub_62F70). It is in
+  code_pointers.txt but follows a `jmp rel32` (tail call) instead of ret/padding, so the earlier sweep skipped it.
+  Sweep widened (ret, ret N, jmp rel32/rel8, jmp [mem], padding): 9 functions added. Checked: no `.data` pointer
+  lands on a `loc_` label inside a translated function.
+- **"Not enough free blocks / free 0 more"**: Heroes calls the real XAPI GetDiskFreeSpaceEx (Shadow hooks its own
+  wrapper). `NtQueryVolumeInformationFile` was an empty stub; it now answers FileFsSizeInformation (3) and
+  FileFsFullSizeInformation (7) with an 8 GB drive, 4 GB free, 16 KB clusters.
+- Open, graphics (next): noise in cutscene subtitles, the loading screen's MISSION text and side panels; Story select
+  character models with wrong textures/shading (Knuckles faceted, Shadow/Big/Omega textures). Stray lines next to some
+  glyphs ("|y", line above "the"). `[texfmt]` log added to list the Xbox->host format pairs actually used.
+- **Seaside Hill crash 2 (0xAB040)**: stage object `create` functions in .data definition tables, many right after a
+  jump table. Found by a prologue scan (`mov ecx, [0x5456D8]`): 15 functions added.
+
+## 2026-12-01: Seaside Hill crash 3, full raw pointer scan, frame trace
+- **Crash in mid-stage (after the gate forcing the Power character, at a loop)**: indirect call to untranslated
+  0x2637B0 (from sub_261B80), referenced only from .rdata 0x3CCABC and placed right after a jump table.
+- **Full raw scan** (replaces the piecemeal sweeps): every 4-byte word in every non-code section that points into a
+  code section at an untranslated, 16-aligned address with a plausible boundary before it: 72 hits. Each was checked
+  in Ghidra with `tools/ghidra_scripts/WhatIsAt.java` (instruction start / mid-instruction / data / undefined).
+  6 real never-disassembled functions: 0x14EA0, 0xB6B80, 0x113BC0, 0x18C1A0, 0x195CB0, 0x2637B0. The rest: bytes in
+  the middle of instructions, code inside known functions, and C++ exception unwind funclets (0x3297C0...).
+  Pitfall: the mapping file writes addresses in UPPERCASE hex; a lowercase-only regex silently drops most of them.
+- **Save "free 0 more blocks" (real cause)**: the host's `NtOpenFile` always returned -1, so XAPI GetDiskFreeSpaceEx
+  (sub_2791A1) failed before it reached `NtQueryVolumeInformationFile`. Opens with FILE_OPEN_FOR_FREE_SPACE_QUERY
+  (0x800000) now succeed with a placeholder kernel object; all other opens are unchanged.
+- **"Slow loading" log spam**: one vertex shader logged "NOT in shader cache" 51,764 times (only 5 real compiles;
+  the second-level cache finds the rest). Now logged once per hash. `[loadprof]` (heroes/load_profile.h) prints file
+  read and texture upload time every 5 s while loading, to find where load time goes.
+- **Unhooked D3D functions Heroes calls but Shadow doesn't** (from d3d_unhooked_external.txt, decompiled):
+  0x32B5A0 = D3DDevice_CopyRects (NV2A blit, called from RW 0x2B93E0: never copies on the host);
+  0x32D780 = viewport offset/scale from the guest device's viewport fields (RW skin setup 0x2C3F40: wrong if the
+  host's SetViewport hook doesn't update them); 0x32AF30 copies 0x300 bytes of device state; 0x32C1D0 display mode
+  query; 0x32CE70 CreateVertexShader; 0x32E9D0/0x32EA60 NV2A state writes; 0x3353F0 CreateSurface wrapper;
+  0x3389E0 create texture + surface; 0x338AC0 returns 1. Candidates for the open graphics bugs, not yet proven.
+- **Black right strip in stage (1536 of 1920)**: not scissor (`g_scissorTestEnable` is never set; scissor follows
+  the viewport) and not a viewport (`[vp]` saw only full-screen 640x480 and 256x256 2,2 252x252).
+- **Frame trace (F9)**, `gpu/frame_trace.inl`: records the next frame's render-target changes, clears, texture
+  updates and draws (state + textures T<id>) to frame_trace_<n>/trace.txt and reads every used texture back from
+  the GPU into T<id>.dds. Replaces the one-off `[p8dump]`/`[vp]` dumps for rendering bugs.
+
+## 2026-12-01: First full Seaside Hill run, frame-trace findings
+- Owner played Seaside Hill to the goal and into the special stage and Ocean Palace (no crash).
+- **Create crashed**: XCreateSaveGame (sub_278CC7) -> CreateDirectory (sub_27A04F) -> `NtCreateFile`, an empty stub
+  that returned success without a handle; the game then closed its stale variable (the path pointer) as a handle.
+  `NtCreateFile`, `NtWriteFile`, `NtQueryInformationFile` (FileNetworkOpenInformation) are now real
+  (kernel/io/file_system.cpp, through ResolvePath: u:\<id>\ -> save folder). Other callers now get real handles too:
+  sub_27A577 (metadata writer), sub_27A65E, sub_3230B4, sub_339200 (not yet checked).
+- **Garbled runtime text (subtitles, MISSION text, hint text, HUD icons)**, frame traces 1/2: RenderWare keeps the
+  D3D lock pitch as the raster stride, the game draws into RW's linear copy with it, and RW's unlock swizzles with
+  XGSwizzleRect(Pitch = 0) = tight rows. The host reported width * max(host, Xbox) bytes (1024 for a 256-wide P8
+  texture whose host copy is 32-bit). Swizzled textures now report width * Xbox bytes per pixel.
+- **Black strip right of x=1536 in stages**, trace 3: the 640x480 back buffer is drawn with a 512x512 depth surface
+  (host 1536x1152); D3D12 clips to the smallest attachment. Host depth textures are now at least back-buffer sized
+  (Heroes_UpscaledDepthResolution in gpu/video.cpp).
+- **Movie tear** (moves between runs): not a write-after-unlock race ([fmvdiag]: no rows change after unlock), and
+  VSync presents without tearing. Still open; next: F9 on a torn frame to see if the movie texture itself is torn.
+- **Story select models**: their textures read back correctly (trace 0 contact sheet). Most skinned draws
+  (VS type 2, shaders from ShadowRecomp's prebuilt cache, hash 0 in the trace) have no texture bound. Open: compare
+  with xemu; suspects are lighting/env-map constants and textures bound through unhooked paths.

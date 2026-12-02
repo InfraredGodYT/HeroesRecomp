@@ -7,6 +7,7 @@
 #include <user/paths.h>
 #include <mod/mod_loader.h>
 #include <user/achievement_manager.h>
+#include <heroes/load_profile.h>
 
 // Original code from Unleashed Recomp, O.G Xbox uses similar file / write operation functions than Xbox 360.
 
@@ -285,6 +286,9 @@ void CreateSaveMetaMidAsmHook(X86Context& __restrict ctx, uint8_t* base)
 
 uint32_t XReadFile_r(FileHandle* Handle, void* buffer, int length, uint32_t* bytesRead, XOVERLAPPED* overLapped)
 {
+	LoadProfile::ScopeTimer loadTimer(LoadProfile::fileNs); // Heroes: load profiler
+	LoadProfile::fileReads++;
+	LoadProfile::fileBytes += uint32_t(length);
 	uint32_t result = FALSE;
 	if (overLapped != nullptr)
 	{
@@ -623,6 +627,146 @@ X86_OVERRIDE_FUNC(sub_2AEC9A)
 	}
 }
 #endif // HEROES-TODO
+
+// ---- Heroes: NT file calls (kernel imports NtCreateFile / NtWriteFile / NtQueryInformationFile) ----
+// Shadow never reaches these: it hooks its own save functions. Heroes uses the stock XAPI save code, whose
+// XCreateSaveGame (sub_278CC7) calls CreateDirectory (sub_27A04F) and creates SaveMeta.xbx through NtCreateFile, and
+// a metadata writer (sub_27A577) uses NtCreateFile + NtQueryInformationFile + NtWriteFile. The empty stubs returned
+// success without a handle, so the game closed a garbage handle and crashed on "Create" (2026-12-01).
+// Paths go through FileSystem::ResolvePath like every other file (u:\<save id>\ -> the save folder).
+//
+// C++ notes: dynamic_cast<FileHandle*>(obj) returns nullptr when obj is a different kind of kernel object (like
+// checking a Lua table's type field before using it); std::fstream is a file opened for reading and writing.
+
+static std::string Heroes_ObjectAttributesPath(uint32_t objectAttributes)
+{
+	auto base = g_memory.base;
+	// OBJECT_ATTRIBUTES: +0 RootDirectory, +4 ObjectName (ANSI_STRING*); ANSI_STRING: +0 Length (u16), +4 Buffer
+	const uint32_t name = X86_LOAD_U32(objectAttributes + 4);
+	if (name == 0)
+		return {};
+	const uint16_t length = X86_LOAD_U16(name);
+	const uint32_t buffer = X86_LOAD_U32(name + 4);
+	std::string path((const char*)g_memory.Translate(buffer), length);
+	if (path.rfind("\\??\\", 0) == 0) // NT DOS-devices prefix
+		path.erase(0, 4);
+	return path;
+}
+
+static void Heroes_SetIoStatus(uint32_t* ioStatusBlock, uint32_t status, uint32_t information)
+{
+	if (ioStatusBlock != nullptr)
+	{
+		ioStatusBlock[0] = status;
+		ioStatusBlock[1] = information;
+	}
+}
+
+uint32_t Heroes_NtCreateFile(uint32_t* fileHandle, uint32_t desiredAccess, uint32_t objectAttributes, uint32_t* ioStatusBlock,
+	uint32_t createDisposition, uint32_t createOptions)
+{
+	const std::string xboxPath = Heroes_ObjectAttributesPath(objectAttributes);
+	const std::filesystem::path path = FileSystem::ResolvePath(xboxPath, false);
+	std::error_code ec;
+	const bool exists = std::filesystem::exists(path, ec);
+	LOGFN("NtCreateFile \"{}\" -> {} (disposition {}, options 0x{:X}, exists {})", xboxPath, path.string(), createDisposition, createOptions, exists);
+
+	// Dispositions: SUPERSEDE 0, OPEN 1, CREATE 2, OPEN_IF 3, OVERWRITE 4, OVERWRITE_IF 5
+	const bool mustExist = createDisposition == FILE_OPEN || createDisposition == 4 /* FILE_OVERWRITE */;
+	if (mustExist && !exists)
+	{
+		Heroes_SetIoStatus(ioStatusBlock, X_STATUS_OBJECT_NAME_NOT_FOUND, 0);
+		return X_STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+	if (createDisposition == FILE_CREATE && exists)
+	{
+		Heroes_SetIoStatus(ioStatusBlock, X_STATUS_OBJECT_NAME_COLLISION, 0);
+		return X_STATUS_OBJECT_NAME_COLLISION;
+	}
+
+	if (createOptions & FILE_DIRECTORY_FILE)
+	{
+		if (!exists)
+			std::filesystem::create_directories(path, ec);
+		// Directory handles are only closed by the game: a FileHandle with no open stream stands in for one
+		// (writes to it fail).
+		FileHandle* dir = CreateKernelObject<FileHandle>();
+		dir->path = path;
+		*fileHandle = GetKernelHandle(dir);
+		Heroes_SetIoStatus(ioStatusBlock, X_STATUS_SUCCESS, exists ? 1 /* FILE_OPENED */ : 2 /* FILE_CREATED */);
+		return X_STATUS_SUCCESS;
+	}
+
+	const bool truncate = createDisposition == 0 || createDisposition == 4 || createDisposition == FILE_OVERWRITE_IF;
+	if (!exists || truncate)
+	{
+		std::filesystem::create_directories(path.parent_path(), ec);
+		std::ofstream create(path, std::ios::binary | std::ios::trunc); // create or empty the file
+	}
+
+	// GENERIC_WRITE, GENERIC_ALL, FILE_WRITE_DATA, FILE_APPEND_DATA
+	const bool write = (desiredAccess & (0x40000000 | 0x10000000 | 0x2 | 0x4)) != 0;
+	FileHandle* handle = CreateKernelObject<FileHandle>();
+	handle->stream.open(path, std::ios::binary | std::ios::in | (write ? std::ios::out : std::ios::openmode{}));
+	handle->path = path;
+	if (!handle->stream.is_open())
+	{
+		LOGFN_ERROR("NtCreateFile: could not open {}", path.string());
+		DestroyKernelObject(handle);
+		Heroes_SetIoStatus(ioStatusBlock, X_STATUS_OBJECT_NAME_NOT_FOUND, 0);
+		return X_STATUS_OBJECT_NAME_NOT_FOUND;
+	}
+	*fileHandle = GetKernelHandle(handle);
+	Heroes_SetIoStatus(ioStatusBlock, X_STATUS_SUCCESS, exists ? (truncate ? 3 /* FILE_OVERWRITTEN */ : 1) : 2);
+	return X_STATUS_SUCCESS;
+}
+
+static FileHandle* Heroes_AsFile(void* object)
+{
+	return IsKernelObject(object) ? dynamic_cast<FileHandle*>((KernelObject*)object) : nullptr;
+}
+
+uint32_t Heroes_NtWriteFile(void* fileObject, const void* buffer, uint32_t length, const uint32_t* byteOffset, uint32_t* ioStatusBlock)
+{
+	FileHandle* file = Heroes_AsFile(fileObject);
+	if (file == nullptr)
+	{
+		LOGFN_ERROR("NtWriteFile on a handle that is not a file");
+		return 0xC0000008L; // STATUS_INVALID_HANDLE
+	}
+	if (byteOffset != nullptr)
+	{
+		const uint64_t offset = byteOffset[0] | (uint64_t(byteOffset[1]) << 32);
+		file->stream.clear();
+		file->stream.seekp(std::streamoff(offset), std::ios::beg);
+	}
+	file->stream.write((const char*)buffer, length);
+	file->stream.flush();
+	const bool ok = !file->stream.fail();
+	Heroes_SetIoStatus(ioStatusBlock, ok ? X_STATUS_SUCCESS : 0xC0000185L /* STATUS_IO_DEVICE_ERROR */, ok ? length : 0);
+	return ok ? X_STATUS_SUCCESS : 0xC0000185L;
+}
+
+uint32_t Heroes_NtQueryInformationFile(void* fileObject, uint32_t* ioStatusBlock, void* info, uint32_t length, uint32_t infoClass)
+{
+	FileHandle* file = Heroes_AsFile(fileObject);
+	constexpr uint32_t FileNetworkOpenInformation = 0x22; // 0x38 bytes: 4 times, AllocationSize, EndOfFile, attributes
+	if (file == nullptr || infoClass != FileNetworkOpenInformation || length < 0x38 || info == nullptr)
+	{
+		LOGFN_WARNING("NtQueryInformationFile: class 0x{:X} not supported", infoClass);
+		Heroes_SetIoStatus(ioStatusBlock, 0xC0000003L, 0);
+		return 0xC0000003L; // STATUS_INVALID_INFO_CLASS
+	}
+	std::error_code ec;
+	const uint64_t size = std::filesystem::file_size(file->path, ec);
+	memset(info, 0, 0x38);
+	memcpy((uint8_t*)info + 0x20, &size, 8); // AllocationSize
+	memcpy((uint8_t*)info + 0x28, &size, 8); // EndOfFile
+	const uint32_t attributes = 0x80; // FILE_ATTRIBUTE_NORMAL
+	memcpy((uint8_t*)info + 0x30, &attributes, 4);
+	Heroes_SetIoStatus(ioStatusBlock, X_STATUS_SUCCESS, 0x38);
+	return X_STATUS_SUCCESS;
+}
 
 GUEST_FUNCTION_HOOK_STDCALL(sub_2759AF, XCreateFile_r);
 GUEST_FUNCTION_HOOK_STDCALL(sub_275506, XReadFile_r);

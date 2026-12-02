@@ -1,3 +1,4 @@
+#include <set>
 #include <unordered_set>
 #include <unordered_map>
 #include <string>
@@ -13,6 +14,7 @@
 #include "guest_convert.h"
 #include "render_commands.h"
 #include "vertexshader.h"
+#include <heroes/load_profile.h>
 
 // This page handle textures process, such as palette conversion (originally used on Xbox),
 // copy to the gpu, the custom texs GUI made for Recomp etc.
@@ -360,6 +362,8 @@ static bool DiffPatchControllerGUITexture(GuestTexture* texture, uint8_t* data, 
 
 void CopyTextureToGPU(GuestTexture* tex, const uint8_t* srcOverride)
 {
+	LoadProfile::ScopeTimer loadTimer(LoadProfile::texNs); // Heroes: load profiler
+	LoadProfile::texUploads++;
 	auto base = g_memory.base;
 	auto format = GetXboxPixelContainerFormat((X_D3DFORMAT)tex->guestResource.Format);
 	bool isSwizzled = FormatIsSwizzled(format);
@@ -591,6 +595,16 @@ static void UnlockTextureRect(GuestTexture* texture)
 	RenderCommand cmd;
 	cmd.type = RenderCommandType::UnlockTextureRect;
 	cmd.unlockTextureRect.texture = texture;
+	// Heroes fix (movie tearing about 1/4 down the screen): the render thread uploads this a frame or more later,
+	// while the movie decoder is already writing the next frame into the same lock buffer, so the upload mixed two
+	// frames. Copy the pixels now, when the game says they are finished; the render thread uploads the copy.
+	cmd.unlockTextureRect.snapshot = nullptr;
+	if (texture->mappedMemory != nullptr && texture->sizeOfTextureRect != 0)
+	{
+		cmd.unlockTextureRect.snapshot = (uint8_t*)malloc(texture->sizeOfTextureRect);
+		if (cmd.unlockTextureRect.snapshot != nullptr)
+			memcpy(cmd.unlockTextureRect.snapshot, texture->mappedMemory, texture->sizeOfTextureRect);
+	}
 
 	g_frameReadsGuestMemory = true;
 	SendRenderCommand(cmd);
@@ -713,6 +727,17 @@ static void LockTextureRect(GuestTexture* texture, int32_t level, GuestLockedRec
 	}
 
 	texture->sizeOfTextureRect = slicePitch;
+
+	// Heroes fix (garbled subtitles, MISSION text, hint text and HUD icons, 2026-12-01): for SWIZZLED textures report
+	// the pitch a real Xbox reports, width * Xbox bytes per pixel. RenderWare keeps the lock pitch as the raster's
+	// stride, the game draws text into RenderWare's linear copy with that stride, and RenderWare's unlock swizzles the
+	// copy back with XGSwizzleRect(Pitch = 0), i.e. tight Xbox rows. For an 8-bit P8 texture (host copy 32-bit) the
+	// old pitch was 4x too large, so rows were written 1024 bytes apart and read 256 apart (frame trace 1, T2).
+	// The buffer stays allocated with the larger pitch above, so nothing can overrun it.
+	const auto xboxFormat = GetXboxPixelContainerFormat(texture->guestResource.Format);
+	if (FormatIsSwizzled(xboxFormat) && !XBFormatIsCompressed(xboxFormat))
+		pitch = texture->g_width * ((XBFormatBitsPerPixel(xboxFormat) + 7) / 8);
+
 	lockedRect->pitch = pitch;
 	lockedRect->bits = g_memory.MapVirtual(texture->mappedMemory);
 }

@@ -841,8 +841,8 @@ LONG NtCreateFile(
 	IN  uint32_t               CreateOptions
 )
 {
-	LOG_UTILITY("!!! STUB !!!");
-	return 0;
+	// Heroes: implemented in kernel/io/file_system.cpp (the XAPI save code uses it; the stub crashed "Create").
+	return Heroes_NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes_, IoStatusBlock_, CreateDisposition, CreateOptions);
 }
 
 LONG NtDeviceIoControlFile(
@@ -895,6 +895,21 @@ LONG NtOpenFile(
 	ULONG ShareAccess,
 	ULONG OpenOptions
 ) {
+	// Heroes fix ("You need to free 0 more blocks", 2026-12-01): XAPI GetDiskFreeSpaceEx (Heroes sub_2791A1, and the
+	// cluster-size check sub_27A4FF) opens the drive root with FILE_OPEN_FOR_FREE_SPACE_QUERY, then calls
+	// NtQueryVolumeInformationFile on the handle. This always failed here, so the game saw 0 free blocks.
+	// Hand out a placeholder kernel object (an unused event) so the query runs and NtClose can destroy it normally.
+	// Every other open still fails as before.
+	if ((OpenOptions & FILE_OPEN_FOR_FREE_SPACE_QUERY) && FileHandle != nullptr)
+	{
+		*FileHandle = GetKernelHandle(CreateKernelObject<Event>(true, false));
+		if (IoStatusBlock_ != nullptr)
+		{
+			IoStatusBlock_[0] = X_STATUS_SUCCESS;
+			IoStatusBlock_[1] = 1; // FILE_OPENED
+		}
+		return X_STATUS_SUCCESS;
+	}
 
 	return -1; // NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes_, IoStatusBlock_, 0, ShareAccess, FILE_OPEN, OpenOptions, NULL);
 }
@@ -936,9 +951,8 @@ LONG NtQueryInformationFile(
 	uint32_t FileInformationClass_
 )
 {
-	LOG_UTILITY("!!! STUB !!!");
-
-	return 0;
+	// Heroes: implemented in kernel/io/file_system.cpp (FileNetworkOpenInformation only, used by the XAPI save code).
+	return Heroes_NtQueryInformationFile(FileHandle, IoStatusBlock_, FileInformation, FileInformationLength, FileInformationClass_);
 }
 
 LONG NtQuerySymbolicLinkObject(HANDLE LinkHandle, void* TargetName_, PULONG ReturnedLength
@@ -1058,9 +1072,8 @@ LONG NtWriteFile(
 	ULONG Length,
 	uint32_t* ByteOffset
 ) {
-
-	LOG_UTILITY("!!! STUB !!!");
-	return X_STATUS_SUCCESS;
+	// Heroes: implemented in kernel/io/file_system.cpp (FileHandle is the host pointer to the kernel object).
+	return Heroes_NtWriteFile(FileHandle, Buffer, Length, ByteOffset, (uint32_t*)IoStatusBlock_);
 }
 
 void NtYieldExecution() {
@@ -1230,7 +1243,36 @@ LONG NtQueryVolumeInformationFile(
 	uint32_t FsInformationClass_
 )
 {
+	// Heroes: answer the size queries. Heroes calls the real XAPI GetDiskFreeSpaceEx (Shadow's own wrapper is hooked
+	// instead, see UserPathExist), which reads FileFsSizeInformation / FileFsFullSizeInformation. The empty stub left
+	// the buffer untouched, so the game saw 0 free blocks ("You need to free 0 more blocks", 2026-12-01).
+	// Report a large drive with Xbox geometry: 16 KB clusters (32 sectors of 512 bytes).
+	constexpr uint32_t FileFsSizeInformation = 3, FileFsFullSizeInformation = 7;
+	constexpr uint32_t sectorsPerUnit = 32, bytesPerSector = 512;
+	constexpr uint64_t totalUnits = (8ull << 30) / (sectorsPerUnit * bytesPerSector);     // 8 GB
+	constexpr uint64_t availableUnits = (4ull << 30) / (sectorsPerUnit * bytesPerSector); // 4 GB free
 
+	uint32_t written = 0;
+	if (FsInformation != nullptr)
+	{
+		auto put64 = [&](uint32_t offset, uint64_t v) { memcpy((uint8_t*)FsInformation + offset, &v, 8); };
+		auto put32 = [&](uint32_t offset, uint32_t v) { memcpy((uint8_t*)FsInformation + offset, &v, 4); };
+		if (FsInformationClass_ == FileFsSizeInformation && Length >= 24)
+		{
+			put64(0, totalUnits); put64(8, availableUnits); put32(16, sectorsPerUnit); put32(20, bytesPerSector);
+			written = 24;
+		}
+		else if (FsInformationClass_ == FileFsFullSizeInformation && Length >= 32)
+		{
+			put64(0, totalUnits); put64(8, availableUnits); put64(16, availableUnits); put32(24, sectorsPerUnit); put32(28, bytesPerSector);
+			written = 32;
+		}
+	}
+	if (IoStatusBlock_ != nullptr)
+	{
+		IoStatusBlock_[0] = X_STATUS_SUCCESS; // Status
+		IoStatusBlock_[1] = written;          // Information
+	}
 	return X_STATUS_SUCCESS;
 }
 

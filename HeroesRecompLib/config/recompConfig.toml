@@ -445,6 +445,48 @@ functions = [
 	# `mov [mem], imm` / `push imm`), invisible to the data-section sweep. Found by scanning the generated code.
 	{ address = 0x2D56D0, size = 0x6 }, # jmp [0x638380] thunk, installed by sub_2D5850, called from sub_724A0 on the first frame
 	{ address = 0x27BD8A, size = 0x3 }, # ret 8 (do-nothing callback), used by sub_27BD8D
+	# Seaside Hill crash (2026-12-01): data-only functions that follow a tail jump (jmp rel32) instead of ret/padding,
+	# which the earlier sweeps skipped. 0xA7240 is called by stage setup (sub_62F70). Validated with FuncSize.java
+	# (clean disassembly, ends in ret or a tail jmp to the shared epilogue 0x41A20).
+	{ address = 0x9B8C0, size = 0x23 },
+	{ address = 0xA7240, size = 0x8A },
+	{ address = 0xCAE70, size = 0x37 },
+	{ address = 0x14BDD0, size = 0x32 },
+	{ address = 0x194430, size = 0xB },
+	{ address = 0x1A2180, size = 0x32 },
+	{ address = 0x1A22A0, size = 0x32 },
+	{ address = 0x1A23C0, size = 0x32 },
+	{ address = 0x27CF5C, size = 0xE },
+	# Stage object creation functions (2026-12-01, Seaside Hill crash 2 at 0xAB040). Stage setup (sub_62F70) calls
+	# objectDef->create (+0xC) from object definition tables in .data. All start with `mov ecx, [0x5456D8]` and many
+	# follow a jump table, so neither Ghidra's pointer list nor the ret/jmp sweeps saw them. Found by scanning every
+	# .data/.rdata word for untranslated .text addresses starting with that prologue; sized with FuncSize.java.
+	{ address = 0x6BBA0, size = 0x21 },
+	{ address = 0x6E820, size = 0x21 },
+	{ address = 0x944E0, size = 0x23 },
+	{ address = 0x9AD70, size = 0x23 },
+	{ address = 0xA8730, size = 0x23 },
+	{ address = 0xAB040, size = 0x23 },
+	{ address = 0xAFA10, size = 0x25 },
+	{ address = 0xD5870, size = 0x20 },
+	{ address = 0xD8F20, size = 0x23 },
+	{ address = 0xF0A30, size = 0x23 },
+	{ address = 0x101290, size = 0x23 },
+	{ address = 0x129720, size = 0x23 },
+	{ address = 0x135930, size = 0x23 },
+	{ address = 0x19B750, size = 0x23 },
+	{ address = 0x23D460, size = 0x25 },
+	# Full raw pointer scan (2026-12-01, Seaside Hill crash 3 at 0x2637B0 after the loop): every 4-byte word in the
+	# non-code sections that points at an untranslated, 16-aligned .text address; then classified in Ghidra
+	# (tools/ghidra_scripts/WhatIsAt.java). Of 72 hits, these 6 are real never-disassembled function starts, each in a
+	# table next to translated functions. The rest were mid-instruction bytes, code inside known functions, or C++
+	# exception unwind funclets.
+	{ address = 0x14EA0, size = 0xC },
+	{ address = 0xB6B80, size = 0x12 },
+	{ address = 0x113BC0, size = 0x47 },
+	{ address = 0x18C1A0, size = 0x13D },
+	{ address = 0x195CB0, size = 0x1 },
+	{ address = 0x2637B0, size = 0x78 },
 ]
 
 # banned_addresses: ranges not to recompile.

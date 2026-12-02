@@ -1,3 +1,6 @@
+#include <tuple>
+#include <set>
+#include <heroes/load_profile.h>
 #include "video.h"
 #include "surface_resize.h"
 
@@ -2250,6 +2253,16 @@ static void GetUpscaledSurfaceResolution(uint32_t widthOrigin, uint32_t heightOr
 	*heightOut = height;
 }
 
+// Heroes fix (black strip right of x=1536 in stages, frame trace 3): Seaside Hill renders the 640x480 back buffer
+// with a 512x512 depth surface. The NV2A addresses depth through its pitch, so drawing past the surface's nominal
+// width works on the Xbox; D3D12/Vulkan clip every draw to the smallest bound attachment instead, which cut the
+// picture (HUD included) at 512 * 3 = 1536 pixels. Host depth textures are therefore made at least as large as the
+// Xbox back buffer. The guest still sees its own size (g_width/g_height); only the host texture is larger.
+static void Heroes_UpscaledDepthResolution(uint32_t widthOrigin, uint32_t heightOrigin, uint32_t* widthOut, uint32_t* heightOut)
+{
+	GetUpscaledSurfaceResolution(std::max(widthOrigin, 640u), std::max(heightOrigin, 480u), widthOut, heightOut);
+}
+
 // This is needed because uninitialized RT / depth can crash the game under specific windows version if (and only if) VS is installed.
 void DiscardInitRenderResource(RenderTexture* texture, const bool isRT)
 {
@@ -2284,7 +2297,10 @@ static void RecreateGuestSurfaceTexture(GuestBaseTexture* tex, bool isRT)
 
 	uint32_t newWidth, newHeight;
 
-	GetUpscaledSurfaceResolution(tex->g_width, tex->g_height, &newWidth, &newHeight);
+	if (isRT)
+		GetUpscaledSurfaceResolution(tex->g_width, tex->g_height, &newWidth, &newHeight);
+	else
+		Heroes_UpscaledDepthResolution(tex->g_width, tex->g_height, &newWidth, &newHeight); // Heroes: see the function
 	tex->textureHolder = g_device->createTexture(RenderTextureDesc::Texture2D(newWidth, newHeight, 1, tex->format, isRT ? RenderTextureFlag::RENDER_TARGET : RenderTextureFlag::DEPTH_TARGET));
 	tex->texture = tex->textureHolder.get();
 	tex->textureGeneration = NextGuestTextureGeneration();
@@ -2893,7 +2909,16 @@ GuestShader* CreateShader(ResourceType resourceType)
 	{
 		// B2B7A0A5E7D5805F
 		// CEFA8AE484BFF7A2
-		if (hash != 0xB2B7A0A5E7D5805FULL && hash != 0xCEFA8AE484BFF7A2ULL) {
+		// Heroes: log each hash once. There is no prebuilt Heroes shader cache, so every CreateShader call came here
+		// (51,769 lines in one session) although FindShaderCacheEntryNew below finds all but the first.
+		static std::mutex s_notInCacheMutex;
+		static std::set<uint64_t> s_notInCacheLogged;
+		bool firstTime;
+		{
+			std::lock_guard l(s_notInCacheMutex);
+			firstTime = s_notInCacheLogged.insert(hash).second;
+		}
+		if (firstTime && hash != 0xB2B7A0A5E7D5805FULL && hash != 0xCEFA8AE484BFF7A2ULL) {
 			LOGFN("CreateShader: {} NOT in shader cache hash={:016X} (falling back to runtime compilation)",
 				isVertexShader ? "VS" : "PS", hash);
 		}
@@ -3833,8 +3858,12 @@ static void ProcBeginCommandList(const RenderCommand& cmd)
 		ProcessRenderCommand(deferredCmd);
 }
 
+// Heroes: F9 frame trace (debugging tool, see the file).
+#include "frame_trace.inl"
+
 static void ProcEndFrame(const RenderCommand& cmd)
 {
+	FrameTrace::QueueReadbacks(); // Heroes: only while a frame trace is recording
 	ProcExecuteCommandList(cmd);
 
 	presentExecuted = false;
@@ -3844,6 +3873,9 @@ static void ProcEndFrame(const RenderCommand& cmd)
 		g_swapChainValid = g_swapChain->present(g_backBufferIndex, signalSemaphores, std::size(signalSemaphores));
 	}
 	presentExecuted = true;
+
+	FrameTrace::Finish(); // Heroes: writes the trace when one was recording
+	FrameTrace::PollKey();
 
 	g_frame = g_nextFrame;
 	g_nextFrame = (g_frame + 1) % NUM_FRAMES;
@@ -3874,6 +3906,7 @@ static void ProcEndFrame(const RenderCommand& cmd)
 
 	CheckSwapChain(cmd.endFrame.gameThreadWaits);
 	ProcBeginCommandList(cmd);
+	FrameTrace::BeginIfPending();
 
 	g_frameEndsDone.fetch_add(1);
 	g_frameEndsDone.notify_all();
@@ -3962,7 +3995,10 @@ GuestTexture* CreateTexture(uint32_t width, uint32_t height, uint32_t depth, uin
 	if (usage == 1) //will be RenderTarget
 	{
 		uint32_t newWidth, newHeight;
-		GetUpscaledSurfaceResolution(width, height, &newWidth, &newHeight);
+		if (FormatIsDepthBuffer(format) && ConvertFormat(format) == DepthStencilFormat)
+			Heroes_UpscaledDepthResolution(width, height, &newWidth, &newHeight); // Heroes: see the function
+		else
+			GetUpscaledSurfaceResolution(width, height, &newWidth, &newHeight);
 		width = newWidth;
 		height = newHeight;
 	}
@@ -3973,6 +4009,15 @@ GuestTexture* CreateTexture(uint32_t width, uint32_t height, uint32_t depth, uin
 	desc.mipLevels = levels;
 	desc.arraySize = 1;
 	desc.format = ConvertFormat(format);
+	{
+		// Heroes: log each Xbox -> host texture format pair once (shows which formats the game really uses; a wrong pair
+		// shows up as noise or wrong colours on screen).
+		static std::mutex s_fmtMutex; static std::set<uint64_t> s_fmtSeen;
+		std::lock_guard l(s_fmtMutex);
+		const uint32_t xf = (uint32_t)format & 0xFF;
+		if (s_fmtSeen.insert((uint64_t(xf) << 32) | uint32_t(desc.format)).second)
+			LOGFN("[texfmt] Xbox format 0x{:02X} -> host format {} (first: {}x{} levels {} usage {})", xf, (int)desc.format, width, height, levels, usage);
+	}
 
 
 	if (desc.format == DepthStencilFormat && FormatIsDepthBuffer(format))
@@ -4083,7 +4128,10 @@ static GuestSurface* CreateSurface(uint32_t width, uint32_t height, X_D3DFORMAT 
 	uint32_t ogHeight = height;
 	uint32_t newWidth, newHeight;
 
-	GetUpscaledSurfaceResolution(width, height, &newWidth, &newHeight);
+	if (isStencil)
+		Heroes_UpscaledDepthResolution(width, height, &newWidth, &newHeight); // Heroes: see the function
+	else
+		GetUpscaledSurfaceResolution(width, height, &newWidth, &newHeight);
 	width = newWidth;
 	height = newHeight;
 
@@ -4442,7 +4490,8 @@ X_D3DFORMAT GetXboxPixelContainerFormat(const uint32_t XboxPixelContainer_Format
 // this seems to be used by FMV
 
 unsigned int GetPixelContainerMipMapLevels(X_D3DPixelContainer* pPixelContainer);
-static void CopyDynamicTextureToGPU(GuestTexture* tex)
+// snapshot (Heroes): read the pixels from this copy instead of the live lock buffer, when given.
+static void CopyDynamicTextureToGPU(GuestTexture* tex, const uint8_t* snapshot = nullptr)
 {
 	auto base = g_memory.base;
 	auto format = GetXboxPixelContainerFormat((X_D3DFORMAT)tex->guestResource.Format);
@@ -4544,7 +4593,7 @@ static void CopyDynamicTextureToGPU(GuestTexture* tex)
 	for (auto& slice : slices)
 	{
 
-		uint8_t* srcData = reinterpret_cast<uint8_t*>(tex->mappedMemory);
+		uint8_t* srcData = const_cast<uint8_t*>(snapshot ? snapshot : reinterpret_cast<const uint8_t*>(tex->mappedMemory));
 		uint8_t* dstData = mappedMemory + slice.dstOffset;
 
 
@@ -4610,7 +4659,8 @@ static void ProcUnlockTextureRect(const RenderCommand& cmd)
 	AddBarrier(args.texture, RenderTextureLayout::COPY_DEST);
 	FlushBarriers();
 
-	CopyDynamicTextureToGPU(args.texture);
+	CopyDynamicTextureToGPU(args.texture, args.snapshot);
+	free(args.snapshot); // Heroes: taken by UnlockTextureRect (textures.cpp); free(nullptr) does nothing
 }
 
 // The two CRI ADX service threads that tick on the vblank
@@ -5267,6 +5317,7 @@ X86_OVERRIDE_FUNC(sub_32AF60)
 int D3DDevice_Swap(X86Context& ctx, int32_t a1)
 {
 	Video::Present(&ctx);
+	LoadProfile::Report(); // Heroes: prints load timings every 5 s while loading
 
 	// Heroes fix (intro ran too fast): Heroes' game logic advances one fixed step per frame, so it relies on Present
 	// waiting for the 60 Hz vertical blank like on the Xbox. Shadow runs on a frame-time clock and doesn't need this.
@@ -6630,6 +6681,8 @@ static void ProcessRenderCommand(const RenderCommand& cmd)
 		g_deferredRenderCommands.push_back(cmd);
 		return;
 	}
+
+	FrameTrace::OnCommand(cmd); // Heroes: only while a frame trace is recording
 
 	switch (cmd.type)
 	{

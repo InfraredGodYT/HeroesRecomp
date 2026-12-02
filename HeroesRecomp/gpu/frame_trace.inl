@@ -1,0 +1,358 @@
+// Frame trace (Heroes debugging tool): press F9 in game and the next frame is recorded into
+// frame_trace_<n>/ next to the exe:
+//   trace.txt   one line per render-target change, clear, texture update and draw call, with the render target,
+//               viewport, shaders, blend/depth state and the textures bound to stages 0-3 (T<id>);
+//               every texture is described once when first seen ("T<id> = ...").
+//   T<id>.dds   mip 0 of each of those textures as the GPU holds it at the end of the frame (read back from the GPU).
+//               The frame itself is the texture marked BACKBUFFER. Unsupported formats are skipped (noted in trace.txt).
+// The goal is to replace guessing with evidence: a broken screen can be traced to the draw and the texture that
+// produce it.
+//
+// Included by video.cpp (it uses the renderer's file-local state), so this is not a separate translation unit.
+// Runs on the render thread only, so no locking.
+//
+// C++ notes: `namespace FrameTrace { ... }` groups these names like a Lua module table; `static` here means
+// "private to this file". std::unordered_map is a hash map (a Lua table keyed by pointer).
+
+namespace FrameTrace
+{
+	static bool s_keyWasDown = false;
+	static bool s_pending = false; // F9 seen: start with the next frame
+	static bool s_active = false;  // recording the current frame
+	static int s_captureCount = 0;
+	static FILE* s_log = nullptr;
+	static uint32_t s_drawIndex = 0;
+	static std::filesystem::path s_dir;
+	static std::vector<GuestBaseTexture*> s_textures;
+	static std::unordered_map<GuestBaseTexture*, int> s_ids;
+
+	struct Readback
+	{
+		int id;
+		std::unique_ptr<RenderBuffer> buffer;
+		RenderFormat format;
+		uint32_t width, height, rowPitch, rows, tightRowBytes;
+	};
+	static std::vector<Readback> s_readbacks;
+
+	static const char* ResourceTypeName(ResourceType type)
+	{
+		switch (type)
+		{
+		case ResourceType::Texture: return "tex";
+		case ResourceType::VolumeTexture: return "vol";
+		case ResourceType::RenderTarget: return "rt";
+		case ResourceType::DepthStencil: return "depth";
+		default: return "?";
+		}
+	}
+
+	// Pointers here come from guest memory. A guest NULL translated to a host pointer is the guest memory base (+ a
+	// small offset), not nullptr: the first version of this trace read through such a pointer and crashed
+	// (2026-12-01, during the intro movie). Treat the first 64 KB of guest memory as "no object".
+	static bool Valid(const void* p)
+	{
+		const auto addr = (const uint8_t*)p;
+		return p != nullptr && !(addr >= g_memory.base && addr < g_memory.base + 0x10000);
+	}
+
+	// Returns the texture's id, describing it in the log the first time it is seen.
+	static int Id(GuestBaseTexture* t)
+	{
+		if (!Valid(t))
+			return -1;
+		auto it = s_ids.find(t);
+		if (it != s_ids.end())
+			return it->second;
+
+		const int id = (int)s_textures.size();
+		s_ids[t] = id;
+		s_textures.push_back(t);
+
+		fprintf(s_log, "T%d = %s guest 0x%08X Format 0x%08X Data 0x%08X g %ux%u host %ux%u hostfmt %d", id,
+			ResourceTypeName(t->type), g_memory.MapVirtual(t), t->guestResource.Format, t->guestResource.Data,
+			t->g_width, t->g_height, t->width, t->height, (int)t->format);
+		if (t->type == ResourceType::Texture || t->type == ResourceType::VolumeTexture)
+		{
+			auto* tex = static_cast<GuestTexture*>(t);
+			fprintf(s_log, " rt=%d fmv=%d mapped=%d live %ux%u", tex->isRenderTarget, tex->isFmv,
+				tex->mappedMemory != nullptr, tex->liveWidth, tex->liveHeight);
+		}
+		else if (t == g_backBuffer)
+		{
+			fprintf(s_log, " BACKBUFFER");
+		}
+		fprintf(s_log, "\n");
+		return id;
+	}
+
+	// Called once per frame at its end (render thread). Starts a trace one frame after F9 goes down.
+	static void PollKey()
+	{
+		const bool down = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F9] != 0;
+		if (down && !s_keyWasDown && !s_active)
+			s_pending = true;
+		s_keyWasDown = down;
+	}
+
+	static void BeginIfPending()
+	{
+		if (!s_pending)
+			return;
+		s_pending = false;
+
+		s_dir = fmt::format("frame_trace_{}", s_captureCount++);
+		std::error_code ec;
+		std::filesystem::create_directories(s_dir, ec);
+		s_log = fopen((s_dir / "trace.txt").string().c_str(), "w");
+		if (s_log == nullptr)
+			return;
+		s_active = true;
+		s_drawIndex = 0;
+		s_textures.clear();
+		s_ids.clear();
+		LOGFN("[frametrace] recording one frame into {}", s_dir.string());
+	}
+
+	static const char* DrawName(RenderCommandType type)
+	{
+		switch (type)
+		{
+		case RenderCommandType::DrawPrimitive: return "DP";
+		case RenderCommandType::DrawIndexedPrimitive: return "DIP";
+		case RenderCommandType::DrawPrimitiveUP: return "DPUP";
+		default: return "?";
+		}
+	}
+
+	// Called for every render command while a frame is being recorded, before the command runs.
+	static void OnCommand(const RenderCommand& cmd)
+	{
+		if (!s_active)
+			return;
+
+		switch (cmd.type)
+		{
+		case RenderCommandType::DestructResource:
+		{
+			// Forget textures destroyed during the frame, so the readback never touches freed memory.
+			auto it = s_ids.find(static_cast<GuestBaseTexture*>(cmd.destructResource.resource));
+			if (it != s_ids.end())
+			{
+				fprintf(s_log, "Destroy T%d\n", it->second);
+				s_textures[it->second] = nullptr;
+				s_ids.erase(it);
+			}
+			break;
+		}
+		case RenderCommandType::SetRenderTarget:
+			fprintf(s_log, "SetRenderTarget T%d\n", Id(cmd.setRenderTarget.renderTarget));
+			break;
+		case RenderCommandType::SetDepthStencilSurface:
+			fprintf(s_log, "SetDepthStencil T%d\n", Id(cmd.setDepthStencilSurface.depthStencil));
+			break;
+		case RenderCommandType::Clear:
+			fprintf(s_log, "Clear flags 0x%X color %.2f %.2f %.2f %.2f z %.3f fixed %d (RT T%d)\n", cmd.clear.flags,
+				cmd.clear.color[0], cmd.clear.color[1], cmd.clear.color[2], cmd.clear.color[3], cmd.clear.z,
+				cmd.clear.isFixed, Id(g_renderTarget));
+			break;
+		case RenderCommandType::SetViewport:
+			fprintf(s_log, "SetViewport %.1f,%.1f %.1fx%.1f z %.2f-%.2f fixed %d\n", cmd.setViewport.x, cmd.setViewport.y,
+				cmd.setViewport.width, cmd.setViewport.height, cmd.setViewport.minDepth, cmd.setViewport.maxDepth,
+				cmd.setViewport.isFixed);
+			break;
+		case RenderCommandType::UnlockTextureRect:
+			fprintf(s_log, "UnlockTextureRect T%d\n", Id(cmd.unlockTextureRect.texture));
+			break;
+		case RenderCommandType::DrawPrimitive:
+		case RenderCommandType::DrawIndexedPrimitive:
+		case RenderCommandType::DrawPrimitiveUP:
+		{
+			uint32_t prim = 0, count = 0;
+			bool isFixed = false;
+			if (cmd.type == RenderCommandType::DrawPrimitive)
+			{
+				prim = cmd.drawPrimitive.primitiveType; count = cmd.drawPrimitive.primitiveCount; isFixed = cmd.drawPrimitive.isFixed;
+			}
+			else if (cmd.type == RenderCommandType::DrawIndexedPrimitive)
+			{
+				prim = cmd.drawIndexedPrimitive.primitiveType; count = cmd.drawIndexedPrimitive.primCount; isFixed = cmd.drawIndexedPrimitive.isFixed;
+			}
+			else
+			{
+				prim = cmd.drawPrimitiveUP.primitiveType; count = cmd.drawPrimitiveUP.primitiveCount; isFixed = cmd.drawPrimitiveUP.isFixed;
+			}
+
+			// Look the textures up first, so their "T<id> = ..." lines come before this draw's line.
+			const int rtId = Id(g_renderTarget);
+			int stageIds[4];
+			for (int stage = 0; stage < 4; stage++)
+				stageIds[stage] = Valid(g_textures[stage]) ? Id(g_textures[stage]) : -1;
+
+			const auto& ps = g_pipelineState;
+			const auto& vp = g_renderviewport.vp;
+			fprintf(s_log, "D%04u %s prim %u count %u fixed %d | RT T%d vp %.0f,%.0f %.0fx%.0f | VS type %d %016llX PS %s %016llX"
+				" | blend %d %d->%d z %d/%d cull %d spec 0x%X | tex",
+				s_drawIndex++, DrawName(cmd.type), prim, count, isFixed, rtId, vp.x, vp.y, vp.width, vp.height,
+				(int)ps.vertexShaderType, Valid(ps.vertexShader) ? (unsigned long long)ps.vertexShader->runtimeHash : 0ull,
+				ps.isFixedFunctionPS ? "fixed" : "prog", Valid(ps.pixelShader) ? (unsigned long long)ps.pixelShader->runtimeHash : 0ull,
+				ps.alphaBlendEnable, (int)ps.srcBlend, (int)ps.destBlend, ps.zEnable, ps.zWriteEnable, (int)ps.cullMode,
+				ps.specConstants);
+			for (int stage = 0; stage < 4; stage++)
+			{
+				if (stageIds[stage] >= 0)
+					fprintf(s_log, " %d:T%d", stage, stageIds[stage]);
+			}
+			// Texture stage combiner (D3DTSS values as the game set them): color op(arg1,arg2) / alpha op(arg1,arg2),
+			// texcoord index (high bits = texcoord generation, e.g. 0x30000 camera-space reflection for env maps).
+			const auto& sc = g_sharedConstants;
+			for (int stage = 0; stage < 2; stage++)
+			{
+				fprintf(s_log, " | s%d c%u(%u,%u) a%u(%u,%u) tci 0x%X", stage, sc.color_op[stage], sc.color_arg1[stage],
+					sc.color_arg2[stage], sc.alpha_op[stage], sc.alpha_arg1[stage], sc.alpha_arg2[stage], sc.TEXCOORDINDEX[stage]);
+			}
+			fprintf(s_log, "\n");
+			break;
+		}
+		default:
+			break;
+		}
+		fflush(s_log); // keep what was written if something crashes mid-frame
+	}
+
+	static bool CanRead(RenderFormat format)
+	{
+		switch (format)
+		{
+		case RenderFormat::B8G8R8A8_UNORM:
+		case RenderFormat::R8G8B8A8_UNORM:
+		case RenderFormat::BC1_UNORM:
+		case RenderFormat::BC2_UNORM:
+		case RenderFormat::BC3_UNORM:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	static void QueueOne(int id, RenderTexture* texture, RenderFormat format, uint32_t width, uint32_t height)
+	{
+		const uint32_t blockWidth = RenderFormatBlockWidth(format);
+		const uint32_t blockBytes = RenderFormatSize(format);
+		const uint32_t cols = (width + blockWidth - 1) / blockWidth;
+		Readback rb;
+		rb.id = id;
+		rb.format = format;
+		rb.width = width;
+		rb.height = height;
+		rb.rows = (height + blockWidth - 1) / blockWidth;
+		rb.tightRowBytes = cols * blockBytes;
+		rb.rowPitch = (rb.tightRowBytes + PITCH_ALIGNMENT - 1) & ~(PITCH_ALIGNMENT - 1);
+		rb.buffer = g_device->createBuffer(RenderBufferDesc::ReadbackBuffer(uint64_t(rb.rowPitch) * rb.rows));
+		g_commandLists[g_frame]->copyTextureRegion(
+			RenderTextureCopyLocation::PlacedFootprint(rb.buffer.get(), format, width, height, 1, rb.rowPitch / blockBytes * blockWidth, 0),
+			RenderTextureCopyLocation::Subresource(texture, 0));
+		s_readbacks.push_back(std::move(rb));
+	}
+
+	// Called at the end of the recorded frame, before its command list is submitted: copy every traced texture
+	// (and the frame) into readback buffers.
+	static void QueueReadbacks()
+	{
+		if (!s_active)
+			return;
+
+		std::vector<std::pair<GuestBaseTexture*, int>> readable;
+		for (int id = 0; id < (int)s_textures.size(); id++)
+		{
+			GuestBaseTexture* t = s_textures[id];
+			if (t == nullptr)
+				continue; // destroyed during the frame
+			if (t->texture == nullptr || IsStaleAliasSurface(t) || t->width == 0 || t->height == 0)
+			{
+				fprintf(s_log, "readback T%d skipped: no live GPU texture\n", id);
+				continue;
+			}
+			if (!CanRead(t->format))
+			{
+				fprintf(s_log, "readback T%d skipped: host format %d not supported by the dump\n", id, (int)t->format);
+				continue;
+			}
+			AddBarrier(t, RenderTextureLayout::COPY_SOURCE);
+			readable.emplace_back(t, id);
+		}
+		FlushBarriers();
+		for (auto [t, id] : readable)
+		{
+			uint32_t width = t->width, height = t->height;
+			if (t == g_backBuffer)
+			{
+				// The back buffer's width/height are the viewport size, not its texture's size.
+				const bool intermediary = t->texture == g_intermediaryBackBufferTexture.get();
+				width = intermediary ? g_intermediaryBackBufferTextureWidth : g_swapChain->getWidth();
+				height = intermediary ? g_intermediaryBackBufferTextureHeight : g_swapChain->getHeight();
+			}
+			QueueOne(id, t->texture, t->format, width, height);
+		}
+		fflush(s_log);
+	}
+
+	static void WriteDDS(const Readback& rb, const uint8_t* data)
+	{
+		const std::string name = rb.id < 0 ? "frame.dds" : fmt::format("T{}.dds", rb.id);
+		FILE* f = fopen((s_dir / name).string().c_str(), "wb");
+		if (f == nullptr)
+			return;
+
+		uint32_t h[32] = {}; // DDS_HEADER (124 bytes) after the magic
+		h[0] = 124;
+		h[1] = 0x1 | 0x2 | 0x4 | 0x1000; // CAPS | HEIGHT | WIDTH | PIXELFORMAT
+		h[2] = rb.height;
+		h[3] = rb.width;
+		h[4] = rb.tightRowBytes;
+		h[18] = 32; // DDS_PIXELFORMAT.dwSize
+		h[26] = 0x1000; // DDSCAPS_TEXTURE
+		switch (rb.format)
+		{
+		case RenderFormat::B8G8R8A8_UNORM:
+			h[19] = 0x41; h[21] = 32; h[22] = 0x00FF0000; h[23] = 0x0000FF00; h[24] = 0x000000FF; h[25] = 0xFF000000; break;
+		case RenderFormat::R8G8B8A8_UNORM:
+			h[19] = 0x41; h[21] = 32; h[22] = 0x000000FF; h[23] = 0x0000FF00; h[24] = 0x00FF0000; h[25] = 0xFF000000; break;
+		case RenderFormat::BC1_UNORM: h[19] = 0x4; memcpy(&h[20], "DXT1", 4); break;
+		case RenderFormat::BC2_UNORM: h[19] = 0x4; memcpy(&h[20], "DXT3", 4); break;
+		case RenderFormat::BC3_UNORM: h[19] = 0x4; memcpy(&h[20], "DXT5", 4); break;
+		default: break;
+		}
+		fwrite("DDS ", 1, 4, f);
+		fwrite(h, 4, 31, f);
+		for (uint32_t row = 0; row < rb.rows; row++)
+			fwrite(data + size_t(row) * rb.rowPitch, 1, rb.tightRowBytes, f);
+		fclose(f);
+	}
+
+	// Called after the recorded frame was submitted: wait for the GPU, then write the files and stop.
+	static void Finish()
+	{
+		if (!s_active)
+			return;
+
+		// The fence's event is auto-reset, so it can only be waited on once: mark this frame as already waited for.
+		g_queue->waitForCommandFence(g_commandFences[g_frame].get());
+		g_commandListStates[g_frame] = false;
+
+		for (auto& rb : s_readbacks)
+		{
+			if (auto* data = (const uint8_t*)rb.buffer->map())
+			{
+				WriteDDS(rb, data);
+				rb.buffer->unmap();
+			}
+		}
+		fprintf(s_log, "%u draws, %zu textures, %zu read back\n", s_drawIndex, s_textures.size(), s_readbacks.size());
+		fclose(s_log);
+		s_log = nullptr;
+		s_readbacks.clear();
+		s_active = false;
+		LOGFN("[frametrace] done: {} draws, {} textures", s_drawIndex, s_textures.size());
+	}
+}

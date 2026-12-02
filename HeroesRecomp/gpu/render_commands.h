@@ -67,6 +67,7 @@ struct RenderCommand
 		struct
 		{
 			GuestTexture* texture;
+			uint8_t* snapshot; // Heroes: copy of the lock buffer taken at unlock (malloc'd, freed by the render thread)
 		} unlockTextureRect;
 
 		struct
