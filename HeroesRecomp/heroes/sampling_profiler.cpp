@@ -25,6 +25,7 @@
 #include <thread>
 #include <tuple>
 #include <vector>
+#include <algorithm>
 #include <fmt/format.h>
 #include <os/logger.h>
 
@@ -179,5 +180,73 @@ namespace SamplingProfiler
 		{
 			s_running = false; // the thread writes the file and exits; joined on the next start
 		}
+	}
+}
+
+// ---- Read call sites for the load profiler (heroes/load_profile.h) ----
+// Every XReadFile records its host call stack (the recompiled sub_XXXXXX functions are real host frames; recompiled
+// code doesn't store guest return addresses, so the guest stack can't be used). Every 5 s [loadprof] prints the top
+// call stacks with their read count and the average time between reads on that stack: a path that reads exactly
+// once per 16.7 ms is frame-locked. Symbolize the addresses with llvm-symbolizer (see tools/xbe_tools/profsym.py).
+#include <chrono>
+#include <mutex>
+#include <heroes/load_profile.h>
+
+namespace LoadProfile
+{
+	struct ReadSite
+	{
+		uint64_t count = 0, bytes = 0, lastNs = 0, gapNs = 0, gaps = 0;
+	};
+	static std::mutex s_siteMutex;
+	static std::map<std::array<uint64_t, 8>, ReadSite> s_sites;
+
+	void RecordReadSite(uint32_t length)
+	{
+		void* frames[10] = {};
+		const USHORT n = RtlCaptureStackBackTrace(1, 10, frames, nullptr);
+		const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
+		std::array<uint64_t, 8> key{};
+		for (USHORT i = 0; i < n && i < 8; i++)
+			key[i] = (uintptr_t)frames[i] - base;
+
+		const uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		std::lock_guard l(s_siteMutex);
+		ReadSite& site = s_sites[key];
+		if (site.lastNs != 0)
+		{
+			site.gapNs += now - site.lastNs;
+			site.gaps++;
+		}
+		site.lastNs = now;
+		site.count++;
+		site.bytes += length;
+	}
+
+	void ReportReadSites(double seconds)
+	{
+		std::lock_guard l(s_siteMutex);
+		uint64_t total = 0;
+		for (auto& [key, site] : s_sites)
+			total += site.count;
+		if (total >= 20)
+		{
+			std::vector<std::pair<const std::array<uint64_t, 8>*, const ReadSite*>> sorted;
+			for (auto& [key, site] : s_sites)
+				sorted.emplace_back(&key, &site);
+			std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.second->count > b.second->count; });
+			for (size_t i = 0; i < sorted.size() && i < 4; i++)
+			{
+				const ReadSite& site = *sorted[i].second;
+				std::string stack;
+				for (uint64_t rva : *sorted[i].first)
+					if (rva)
+						stack += fmt::format(" 0x{:X}", rva);
+				LOGFN("[readsite] {} reads ({:.1f} KB avg) every {:.1f} ms on average, stack{}", site.count,
+					site.bytes / 1024.0 / site.count, site.gaps ? site.gapNs / 1e6 / site.gaps : 0.0, stack);
+			}
+		}
+		s_sites.clear();
 	}
 }

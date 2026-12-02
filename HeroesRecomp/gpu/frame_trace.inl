@@ -28,6 +28,7 @@ namespace FrameTrace
 	static std::vector<GuestBaseTexture*> s_textures;
 	static float s_vsPrev[X_D3DVS_CONSTREG_COUNT][4]; // last dumped vertex shader constants (reset per trace)
 	static std::set<uint64_t> s_vsHashes;
+	static int s_stepCount = 0;                          // per-draw captures taken in this trace
 	static const void* s_lastDecl = nullptr;            // last vertex declaration printed (reset per trace)
 	static uint32_t s_vsHandle = 0;                      // last SetVertexShader handle (for the Xbox vertex layout)
 	static VertexShaderMode s_vsMode = VertexShaderMode::FixedFunction;              // programmable vertex shaders used in the traced frame
@@ -36,6 +37,7 @@ namespace FrameTrace
 	struct Readback
 	{
 		int id;
+		std::string name; // file name inside the trace folder; empty = T<id>.dds
 		std::unique_ptr<RenderBuffer> buffer;
 		RenderFormat format;
 		uint32_t width, height, rowPitch, rows, tightRowBytes;
@@ -165,6 +167,7 @@ namespace FrameTrace
 		s_ids.clear();
 		memset(s_vsPrev, 0, sizeof(s_vsPrev));
 		s_vsHashes.clear();
+		s_stepCount = 0;
 		s_lastDecl = nullptr;
 		LOGFN("[frametrace] recording one frame into {}", s_dir.string());
 	}
@@ -244,6 +247,7 @@ namespace FrameTrace
 
 			// Look the textures up first, so their "T<id> = ..." lines come before this draw's line.
 			const int rtId = Id(g_renderTarget);
+			const int dsId = Id(g_depthStencil); // -1 = no depth buffer bound
 			int stageIds[4];
 			for (int stage = 0; stage < 4; stage++)
 				stageIds[stage] = Valid(g_textures[stage]) ? Id(g_textures[stage]) : -1;
@@ -251,12 +255,12 @@ namespace FrameTrace
 			const auto& ps = g_pipelineState;
 			const auto& vp = g_renderviewport.vp;
 			fprintf(s_log, "D%04u %s prim %u count %u fixed %d | RT T%d vp %.0f,%.0f %.0fx%.0f | VS type %d %016llX PS %s %016llX"
-				" | blend %d %d->%d z %d/%d cull %d spec 0x%X | tex",
+				" | blend %d %d->%d z %d/%d func %d ds T%d zscale %.4g vpz %.2f-%.2f cull %d spec 0x%X | tex",
 				s_drawIndex++, DrawName(cmd.type), prim, count, isFixed, rtId, vp.x, vp.y, vp.width, vp.height,
 				(int)ps.vertexShaderType, Valid(ps.vertexShader) ? (unsigned long long)ps.vertexShader->runtimeHash : 0ull,
 				ps.isFixedFunctionPS ? "fixed" : "prog", Valid(ps.pixelShader) ? (unsigned long long)ps.pixelShader->runtimeHash : 0ull,
-				ps.alphaBlendEnable, (int)ps.srcBlend, (int)ps.destBlend, ps.zEnable, ps.zWriteEnable, (int)ps.cullMode,
-				ps.specConstants);
+				ps.alphaBlendEnable, (int)ps.srcBlend, (int)ps.destBlend, ps.zEnable, ps.zWriteEnable, (int)ps.zFunc, dsId,
+				g_ZScale, vp.minDepth, vp.maxDepth, (int)ps.cullMode, ps.specConstants);
 			for (int stage = 0; stage < 4; stage++)
 			{
 				if (stageIds[stage] >= 0)
@@ -374,6 +378,65 @@ namespace FrameTrace
 		fflush(s_log); // keep what was written if something crashes mid-frame
 	}
 
+	// Per-draw capture ("steps"): after every draw into the back buffer, copy a region of it into a readback buffer,
+	// written as steps/D<draw>.dds (same numbers as the D lines in trace.txt). Stepping through them shows which draw
+	// changes the picture and how. Region in host pixels: HEROES_TRACE_REGION=x,y,w,h (default: Story select's
+	// Team Sonic panel at 1920x1080). Capped at 600 steps (~1 MB each with the default region).
+	static void AfterCommand(const RenderCommand& cmd)
+	{
+		if (!s_active)
+			return;
+		if (cmd.type != RenderCommandType::DrawPrimitive && cmd.type != RenderCommandType::DrawIndexedPrimitive &&
+			cmd.type != RenderCommandType::DrawPrimitiveUP)
+			return;
+		if (g_renderTarget != g_backBuffer || g_backBuffer->texture == nullptr || s_stepCount >= 600)
+			return;
+
+		static int rx = 180, ry = 180, rw = 400, rh = 600;
+		static const bool s_parsed = [] {
+			if (const char* v = getenv("HEROES_TRACE_REGION"))
+				sscanf(v, "%d,%d,%d,%d", &rx, &ry, &rw, &rh);
+			return true;
+		}();
+		(void)s_parsed;
+
+		const bool intermediary = g_backBuffer->texture == g_intermediaryBackBufferTexture.get();
+		const int texW = (int)(intermediary ? g_intermediaryBackBufferTextureWidth : g_swapChain->getWidth());
+		const int texH = (int)(intermediary ? g_intermediaryBackBufferTextureHeight : g_swapChain->getHeight());
+		const int x0 = std::clamp(rx, 0, texW - 1), y0 = std::clamp(ry, 0, texH - 1);
+		const int x1 = std::clamp(rx + rw, x0 + 1, texW), y1 = std::clamp(ry + rh, y0 + 1, texH);
+
+		if (s_stepCount == 0)
+		{
+			std::error_code ec;
+			std::filesystem::create_directories(s_dir / "steps", ec);
+			fprintf(s_log, "steps: region %d,%d %dx%d of the back buffer after each draw into it\n", x0, y0, x1 - x0, y1 - y0);
+		}
+		s_stepCount++;
+
+		Readback rb;
+		rb.id = -2;
+		rb.name = fmt::format("steps/D{:04}.dds", s_drawIndex - 1);
+		rb.format = g_backBuffer->format;
+		rb.width = uint32_t(x1 - x0);
+		rb.height = uint32_t(y1 - y0);
+		rb.rows = rb.height;
+		rb.tightRowBytes = rb.width * RenderFormatSize(rb.format);
+		rb.rowPitch = (rb.tightRowBytes + PITCH_ALIGNMENT - 1) & ~(PITCH_ALIGNMENT - 1);
+		rb.buffer = g_device->createBuffer(RenderBufferDesc::ReadbackBuffer(uint64_t(rb.rowPitch) * rb.rows));
+
+		AddBarrier(g_backBuffer, RenderTextureLayout::COPY_SOURCE);
+		FlushBarriers();
+		const RenderBox box(x0, y0, x1, y1);
+		g_commandLists[g_frame]->copyTextureRegion(
+			RenderTextureCopyLocation::PlacedFootprint(rb.buffer.get(), rb.format, rb.width, rb.height, 1,
+				rb.rowPitch / RenderFormatSize(rb.format), 0),
+			RenderTextureCopyLocation::Subresource(g_backBuffer->texture, 0), 0, 0, 0, &box);
+		AddBarrier(g_backBuffer, RenderTextureLayout::COLOR_WRITE); // back to drawing
+		FlushBarriers();
+		s_readbacks.push_back(std::move(rb));
+	}
+
 	static bool CanRead(RenderFormat format)
 	{
 		switch (format)
@@ -453,7 +516,7 @@ namespace FrameTrace
 
 	static void WriteDDS(const Readback& rb, const uint8_t* data)
 	{
-		const std::string name = rb.id < 0 ? "frame.dds" : fmt::format("T{}.dds", rb.id);
+		const std::string name = !rb.name.empty() ? rb.name : rb.id < 0 ? "frame.dds" : fmt::format("T{}.dds", rb.id);
 		FILE* f = fopen((s_dir / name).string().c_str(), "wb");
 		if (f == nullptr)
 			return;

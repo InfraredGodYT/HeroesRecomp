@@ -595,3 +595,22 @@ added; the other hits were constants or data.
   changing anything.
 - tracecheck.py: `mapped=1` textures (written through the host lock buffer) always differ from their stale guest
   Data; that is expected, not an upload bug.
+- **Per-draw capture (frame trace "steps")**: during an F9 trace, after every draw into the back buffer a region of it
+  is copied out (steps/D<draw>.dds, numbered like trace.txt). Region HEROES_TRACE_REGION=x,y,w,h, default the Story
+  select Team Sonic panel (180,180 400x600 at 1920x1080); capped at 600 steps. Verified on the title screen.
+- Ruled out for slow loads (2026-12-02): guest clock (QPC = RDTSC at 733 MHz, matched), CRI vblank rate (240 Hz made
+  no difference), frame rate (steady 60, 0 immediate presents), Sleep granularity (no sleeps during loads). Loads
+  advance once per frame and need ~3x the frames xemu needs. Profiler call chains inside recompiled code are not
+  reliable (LTCG folding/inlining), so the next step is reading the loading code in Ghidra.
+- **Story select depth (real cause, 2026-12-02)**: the per-draw capture showed Knuckles' head painted over his
+  muzzle: depth testing enabled (z 1/1, LESSEQUAL) but no depth buffer bound (ds none). Two host differences:
+  1. BeginCommandList reset the depth binding to none every frame. On the Xbox the bound render target/depth are
+     device state that persists; RenderWare re-binds only when its cached pair (0x611D54/58) changes, so a scene that
+     never switches render target (Story select) lost depth from its second frame on. Now restored each frame
+     (g_boundDepthStencil); a destroyed surface falls back to the stand-in below.
+  2. Xbox D3D SetRenderTarget(rt, NULL) still programs the NV2A zeta surface (address 0, previous pitch), so depth
+     test/write/clear keep working on hardware (xemu emulates this). The menu camera (title/Story select) has no
+     z-buffer raster ([camz] log). The host binds a 1024x1024 stand-in (g_nullZetaStencil) when no depth surface is
+     bound.
+  Found with: steps capture, trace `ds`/`func` fields, [rtdepth] host stacks (RtlCaptureStackBackTrace: recompiled code
+  doesn't store guest return addresses), [camz] camera z-buffer log.

@@ -336,6 +336,17 @@ static uint32_t g_backBufferIndex;
 static std::unique_ptr<GuestSurface> g_backBufferHolder;
 static GuestSurface* g_backBuffer;
 static GuestSurface* g_defaultStencil;
+// Heroes fix (Story select: parts drawn over each other, faces hidden, 2026-12-02). Xbox D3D's SetRenderTarget with no
+// depth surface still programs the NV2A depth (zeta) surface, at address 0 with the previous pitch, so draws with
+// depth testing enabled still test and write depth (in the memory at physical address 0), and depth clears still
+// clear it. Heroes relies on this: its menu camera has no z-buffer raster, yet Story select draws its 3D characters
+// with depth testing on. The host stands in for that memory with this surface whenever no depth surface is bound.
+static GuestSurface* g_nullZetaStencil;
+// Heroes fix (same bug): the depth surface the game last bound. On the Xbox the bound render target and depth surface
+// are device state that persists across frames, and RenderWare only re-binds when its cached pair changes
+// (0x611D54/58). BeginCommandList reset the host to "no depth" every frame, so a scene that never changes render
+// target (Story select) lost its depth buffer from the second frame on. BeginCommandList now restores this.
+static GuestSurface* g_boundDepthStencil = nullptr;
 
 static std::unique_ptr<RenderTexture> g_intermediaryBackBufferTexture;
 static uint32_t g_intermediaryBackBufferTextureWidth;
@@ -2361,12 +2372,12 @@ static void RecreateGuestSurfaceTexture(GuestBaseTexture* tex, bool isRT)
 static void BeginCommandList(bool canResizeSurfaces)
 {
 	g_renderTarget = g_backBuffer;
-	g_depthStencil = nullptr;
+	g_depthStencil = g_boundDepthStencil; // Heroes: the game's depth binding persists across frames (see g_boundDepthStencil)
 	g_framebuffer = nullptr;
 
 
 	g_pipelineState.renderTargetFormat = BACKBUFFER_FORMAT;
-	g_pipelineState.depthStencilFormat = RenderFormat::UNKNOWN;
+	g_pipelineState.depthStencilFormat = g_depthStencil != nullptr ? g_depthStencil->format : RenderFormat::UNKNOWN;
 
 	if (g_swapChainValid)
 	{
@@ -4459,6 +4470,11 @@ int32_t Direct3D_CreateDevice_r(X86Context& ctx, int32_t Adapter, int32_t Device
 static void ProcDestructResource(const RenderCommand& cmd)
 {
 	const auto& args = cmd.destructResource;
+	// Heroes: never keep a destroyed surface as the persistent depth binding (fall back to the address-0 stand-in).
+	if (args.resource == g_boundDepthStencil && args.resource != g_nullZetaStencil)
+		g_boundDepthStencil = g_nullZetaStencil;
+	if (args.resource == g_depthStencil)
+		g_depthStencil = g_boundDepthStencil;
 	g_tempResources[g_frame].push_back(args.resource);
 }
 
@@ -4714,6 +4730,8 @@ void CRI_BlockUntilVerticalBlank()
 
 	const double vblankHz = std::max(GetTargetFPS(), 60.0); // account for both FMV at 30 fps and higher than 60
 
+	LoadProfile::vblankWaits++; // Heroes: load profiler
+	LoadProfile::ScopeTimer vblankTimer(LoadProfile::vblankNs);
 	vblankPacer.SetFpsLimit(isAdxServiceThread ? 60.0 : vblankHz);
 	vblankPacer.EndFrame(FramePacer::WaitMode::SleepOnly);
 }
@@ -5057,6 +5075,12 @@ X86_OVERRIDE_FUNC(sub_330400)
 		g_defaultStencil = CreateSurface(512, 512, X_D3DFMT_LIN_D24S8);
 		ReplaceDeviceSurface(device, GuestDeviceAutoDepthOffset, g_defaultStencil);
 	}
+	if (g_nullZetaStencil == nullptr)
+	{
+		// Heroes: see g_nullZetaStencil. 1024x1024 so it covers every render target it can be paired with (host
+		// draws are clipped to the smallest attachment), back buffer and render-to-texture targets alike.
+		g_nullZetaStencil = CreateSurface(1024, 1024, X_D3DFMT_LIN_D24S8);
+	}
 }
 
 // The main thread and the loading thread can both run SetRenderTarget at the same time, thus, they can read
@@ -5075,6 +5099,7 @@ void D3DDevice_SetRenderTarget(X86Context& ctx, GuestSurface* surface, GuestSurf
 
 	GuestSurface* newSurface = surface;
 	GuestSurface* newDepthStencil = pNewZStencil;
+
 
 
 	__imp__sub_32B2D0(ctx, base);
@@ -5158,8 +5183,11 @@ static void ProcSetDepthStencilSurface(const RenderCommand& cmd)
 {
 	const auto& args = cmd.setDepthStencilSurface;
 
-	SetDirtyValue(g_dirtyStates.renderTargetAndDepthStencil, g_depthStencil, args.depthStencil);
-	SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.depthStencilFormat, args.depthStencil != nullptr ? args.depthStencil->format : RenderFormat::UNKNOWN);
+	// Heroes: no depth surface = the NV2A's address-0 depth memory (see g_nullZetaStencil).
+	GuestSurface* depthStencil = args.depthStencil != nullptr ? args.depthStencil : g_nullZetaStencil;
+	g_boundDepthStencil = depthStencil;
+	SetDirtyValue(g_dirtyStates.renderTargetAndDepthStencil, g_depthStencil, depthStencil);
+	SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.depthStencilFormat, depthStencil != nullptr ? depthStencil->format : RenderFormat::UNKNOWN);
 }
 
 X86_FUNC_IMPL(__imp__sub_32B910);
@@ -5362,7 +5390,13 @@ X86_OVERRIDE_FUNC(sub_32AF60)
 
 int D3DDevice_Swap(X86Context& ctx, int32_t a1)
 {
-	Video::Present(&ctx);
+	{
+		LoadProfile::ScopeTimer presentTimer(LoadProfile::presentNs); // Heroes: load profiler
+		Video::Present(&ctx);
+	}
+	LoadProfile::frames++;
+	if (!isPresentIntervalOne)
+		LoadProfile::immediateFrames++;
 	LoadProfile::Report(); // Heroes: prints load timings every 5 s while loading
 
 	// Heroes fix (intro ran too fast): Heroes' game logic advances one fixed step per frame, so it relies on Present
@@ -5373,6 +5407,7 @@ int D3DDevice_Swap(X86Context& ctx, int32_t a1)
 	if (isPresentIntervalOne)
 	{
 		thread_local FramePacer s_heroesVblankPacer;
+		LoadProfile::ScopeTimer paceTimer(LoadProfile::paceNs); // Heroes: load profiler
 		s_heroesVblankPacer.SetFpsLimit(60.0);
 		s_heroesVblankPacer.EndFrame(FramePacer::WaitMode::SleepThenSpin);
 	}
@@ -6777,6 +6812,8 @@ static void ProcessRenderCommand(const RenderCommand& cmd)
 		assert(false && "Unrecognized render command type.");
 		break;
 	}
+
+	FrameTrace::AfterCommand(cmd); // Heroes: per-draw capture while a frame trace is recording
 }
 
 static std::thread g_renderThread([]

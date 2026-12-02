@@ -288,6 +288,7 @@ uint32_t XReadFile_r(FileHandle* Handle, void* buffer, int length, uint32_t* byt
 {
 	LoadProfile::ScopeTimer loadTimer(LoadProfile::fileNs); // Heroes: load profiler
 	LoadProfile::fileReads++;
+	LoadProfile::RecordReadSite(uint32_t(length));
 	LoadProfile::fileBytes += uint32_t(length);
 	uint32_t result = FALSE;
 	if (overLapped != nullptr)
