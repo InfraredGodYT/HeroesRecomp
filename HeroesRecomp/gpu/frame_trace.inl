@@ -24,6 +24,8 @@ namespace FrameTrace
 	static uint32_t s_drawIndex = 0;
 	static std::filesystem::path s_dir;
 	static std::vector<GuestBaseTexture*> s_textures;
+	static float s_vsPrev[X_D3DVS_CONSTREG_COUNT][4]; // last dumped vertex shader constants (reset per trace)
+	static std::set<uint64_t> s_vsHashes;              // programmable vertex shaders used in the traced frame
 	static std::unordered_map<GuestBaseTexture*, int> s_ids;
 
 	struct Readback
@@ -138,6 +140,8 @@ namespace FrameTrace
 		s_drawIndex = 0;
 		s_textures.clear();
 		s_ids.clear();
+		memset(s_vsPrev, 0, sizeof(s_vsPrev));
+		s_vsHashes.clear();
 		LOGFN("[frametrace] recording one frame into {}", s_dir.string());
 	}
 
@@ -251,6 +255,24 @@ namespace FrameTrace
 				const float* so = &c[HOST_D3DVS_SCREENSPACE_OFFSET_BASE * 4];
 				fprintf(s_log, " ssScale %.3g %.3g %.3g %.3g ssOffset %.3g %.3g %.3g %.3g", sc[0], sc[1], sc[2], sc[3],
 					so[0], so[1], so[2], so[3]);
+			}
+			// Programmable (VS type 2) draws: dump the vertex shader constants they read. The first such draw lists every
+			// non-zero register; later ones only the registers that changed. Xbox numbering: c-96..c95 (host index
+			// minus 96); c-38/c-37 are the viewport scale/offset the shaders use for oPos.
+			if (ps.vertexShaderType == VertexShaderMode::ShaderProgram)
+			{
+				if (Valid(ps.vertexShader) && ps.vertexShader->runtimeHash != 0)
+					s_vsHashes.insert(ps.vertexShader->runtimeHash);
+				const float* c = reinterpret_cast<const float*>(g_vertexShaderConstants);
+				fprintf(s_log, "\n    vsconst:");
+				for (int r = 0; r < X_D3DVS_CONSTREG_COUNT; r++)
+				{
+					const float* v = &c[r * 4];
+					if (memcmp(v, s_vsPrev[r], sizeof(float) * 4) == 0)
+						continue;
+					memcpy(s_vsPrev[r], v, sizeof(float) * 4);
+					fprintf(s_log, " c%d=(%.4g %.4g %.4g %.4g)", r - 96, v[0], v[1], v[2], v[3]);
+				}
 			}
 			// DrawPrimitiveUP carries its vertices in the command: print the first vertex's raw dwords (position,
 			// colours, texcoords depending on the format) to spot e.g. a zero diffuse alpha.
@@ -400,6 +422,21 @@ namespace FrameTrace
 			{
 				WriteDDS(rb, data);
 				rb.buffer->unmap();
+			}
+		}
+		// The Xbox vertex shader programs (microcode, as the game loaded them) used by programmable draws.
+		{
+			std::lock_guard l(g_vsProgramsMutex);
+			for (uint64_t hash : s_vsHashes)
+			{
+				auto it = g_vsPrograms.find(hash);
+				if (it == g_vsPrograms.end())
+					continue;
+				if (FILE* f = fopen((s_dir / fmt::format("vs_{:016X}.bin", hash)).string().c_str(), "wb"))
+				{
+					fwrite(it->second.data(), 1, it->second.size(), f);
+					fclose(f);
+				}
 			}
 		}
 		fprintf(s_log, "%u draws, %zu textures, %zu read back\n", s_drawIndex, s_textures.size(), s_readbacks.size());

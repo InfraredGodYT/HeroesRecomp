@@ -543,3 +543,7 @@ added; the other hits were constants or data.
   Heroes counterpart: Heroes' code never emits that push pattern.
 - **Tearing** also on Vulkan per owner's monitor photo; VSync reaches both swap chains (D3D12 no tearing flag,
   Vulkan mailbox/FIFO). Movie data and rendered frames verified untorn. Open: driver/display side.
+- **Tearing: solved (not a code issue)**. The owner's NVIDIA Control Panel forced "Vertical sync: Off" globally,
+  which overrides the swap chain on D3D12 and Vulkan. Visible in movies (30 fps, large frame-to-frame changes), barely
+  in 60 fps gameplay. Fix: per-program setting for HeroesRecomp.exe = "Use the 3D application setting".
+  When a tester reports tearing, ask about driver V-Sync overrides first.

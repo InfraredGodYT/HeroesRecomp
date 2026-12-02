@@ -2862,6 +2862,24 @@ static void ProcSetVertexDeclaration(const RenderCommand& cmd)
 	SetDirtyValue(g_dirtyStates.pipelineState, g_pipelineState.vertexDeclaration, args.vertexDeclaration);
 }
 
+// Heroes (frame trace): Xbox vertex shader programs by hash, recorded the first time each is seen, so a trace can
+// save the programs its draws used (vs_<hash>.bin) for offline disassembly.
+uint32_t* GetVertexShaderSlotPtr(const uint32_t SlotIndexAddress);
+size_t GetVshFunctionSize(const uint32_t* pXboxFunction);
+static std::mutex g_vsProgramsMutex;
+static std::unordered_map<uint64_t, std::vector<uint8_t>> g_vsPrograms;
+static void Heroes_RecordVertexShaderProgram(uint64_t hash)
+{
+	std::lock_guard l(g_vsProgramsMutex);
+	if (g_vsPrograms.count(hash))
+		return;
+	const uint32_t* tokens = GetVertexShaderSlotPtr(g_Xbox_VertexShader_FunctionSlots_StartAddress);
+	if (tokens == nullptr)
+		return;
+	const size_t size = GetVshFunctionSize(tokens);
+	g_vsPrograms[hash].assign((const uint8_t*)tokens, (const uint8_t*)tokens + size);
+}
+
 GuestShader* CreateShader(ResourceType resourceType)
 {
 	auto base = g_memory.base;
@@ -2874,6 +2892,8 @@ GuestShader* CreateShader(ResourceType resourceType)
 	}
 
 	uint64_t hash = psDefReg > 0 ? GetPixelShaderKey(psDefReg) : GetVertexShaderKey();
+	if (isVertexShader)
+		Heroes_RecordVertexShaderProgram(hash); // Heroes: frame trace
 	auto findCache = FindShaderCacheEntry(hash);
 
 	GuestShader* shader = nullptr;
@@ -2897,6 +2917,11 @@ GuestShader* CreateShader(ResourceType resourceType)
 		else
 		{
 			shader = findCache->guestShader;
+			// Heroes: shaders created up front from the prebuilt cache never got their hash recorded (frame traces
+			// showed 0). Only used for identification: CompilePendingPipelinesForShader below runs only for shaders
+			// without a cache entry.
+			if (shader->runtimeHash == 0)
+				shader->runtimeHash = hash;
 		}
 	}
 
