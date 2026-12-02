@@ -510,7 +510,11 @@ FindHandle* XFindFirstFile(const char* lpFileName, WIN32_FIND_DATAA* lpFindFileD
 		{
 			findHandle.searchResult.clear();
 			std::error_code ec;
-			if (std::filesystem::is_regular_file(GetSaveFilePath(true), ec))
+			// Heroes fix (save not found after a restart, 2026-12-01): Shadow's save is one file (Save.dat); Heroes uses
+			// the stock XAPI save layout, a folder with SaveMeta.xbx (the save header) and SAVEDATA. Report the save
+			// folder when either exists.
+			if (std::filesystem::is_regular_file(GetSaveFilePath(true), ec) ||
+				std::filesystem::is_regular_file(GetSavePath(true) / "SaveMeta.xbx", ec))
 			{
 				findHandle.searchResult.emplace(u8"save", std::make_pair(0, true));
 			}
