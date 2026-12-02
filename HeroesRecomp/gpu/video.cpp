@@ -4631,7 +4631,12 @@ static void CopyDynamicTextureToGPU(GuestTexture* tex, const uint8_t* snapshot =
 		}
 		else if (bCompressed)
 		{
-			memcpy(dstData, srcData, slice.srcRowPitch * slice.rowCount * slice.depth);
+			// Heroes fix: copy block rows separately when the padded upload pitch differs (see CopyTextureToGPU).
+			if (slice.srcRowPitch == slice.dstRowPitch)
+				memcpy(dstData, srcData, slice.srcRowPitch * slice.rowCount * slice.depth);
+			else
+				for (size_t i = 0; i < slice.rowCount * slice.depth; i++)
+					memcpy(dstData + i * slice.dstRowPitch, srcData + i * slice.srcRowPitch, slice.srcRowPitch);
 		}
 		else
 		{

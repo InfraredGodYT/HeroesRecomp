@@ -209,6 +209,7 @@ set(HEROES_RECOMP_HEROES_CXX_SOURCES
     "heroes/crash_logger.cpp"
     "heroes/file_limits.cpp"
     "heroes/xinput_ports.cpp"
+    "heroes/sampling_profiler.cpp"
 )
 
 

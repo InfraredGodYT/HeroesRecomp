@@ -555,3 +555,30 @@ added; the other hits were constants or data.
   CEE36C8C (stage 0 diffuse*tex, stage 1 env map * TFACTOR, oT1 from c[93]/c[94]). Ruled out: render-state indices
   (no state added after XDK 5000), NORMPACKED3 conversion, missing oT outputs, eye texture matrices (identity).
   Next: trace now logs TFACTOR and all 4 stages incl. arg0/result.
+- **Story select chrome + loading-screen panels: one cause (fixed)**. CopyTextureToGPU (and CopyDynamicTextureToGPU)
+  copied compressed (DXT) mips with one memcpy, ignoring the upload buffer's 256-byte row padding. Rows narrower
+  than 256 bytes (DXT1 < 128 px wide, DXT3/5 < 64 px) were read at the wrong stride: squashed image + data past the
+  texture. Story select's 64x64 DXT1 sphere-map reflection textures became garbage at full gloss strength (chrome);
+  the loading screen's 32x32 DXT1 panel textures showed stripes. Found by comparing T<id>.guest with T<id>.dds;
+  `tools/xbe_tools/tracecheck.py <trace dir>` now does that for every texture in a trace.
+- **Loading speed**: [loadprof] shows file reads ~8 ms and texture uploads 13-27 ms per 5 s while loading, so the
+  time is in the game's own code or in waits. Next: a sampling profiler of the game threads during a load.
+- **After the DXT row fix (owner, 2026-12-01)**: stage loading screens and gameplay look right, chrome gone. Story
+  select: faces (eyes/mouths) of Sonic/Tails/Knuckles missing and some parts look see-through. Faces were visible
+  in the capture before the fix (Sonic's eyes), so correct small mips changed the outcome. Face draws use shader
+  A8B7BE7A (texture -> TEMP, MULTIPLYADD(tfactor, diffuse, tfactor), TEMP x CURRENT; alpha = tex.a x diffuse.a)
+  with alpha blending. The fixed-function PS implements TEMP and MULTIPLYADD. Next: F9 on Story select, check the
+  face texture's mips/alpha with tracecheck.py and the face draws' blend/alpha-test state.
+- **Sampling profiler (F10)**: heroes/sampling_profiler.cpp samples every thread's instruction pointer (suspend,
+  GetThreadContext, resume; no allocation while suspended); waiting threads are attributed to the nearest return
+  address into the exe's code sections. profile_<n>.txt -> `tools/xbe_tools/profsym.py <profile> <exe>`.
+  Unattended: HEROES_PROFILE_FRAMES=<start>,<stop>. Tested 20 s during startup without problems.
+- **Load profiles (first try)**: during Story select and stage loads no thread is busy (main game thread ~2%
+  running, render thread idle waiting for commands): loading time is waiting, not computation. The first profiler
+  version attributed waits by scanning the stack for any exe address (stale values); it now unwinds with
+  RtlLookupFunctionEntry/RtlVirtualUnwind and records up to 8 exe frames per sample; profsym.py shows
+  "host function <- first game function (sub_XXXXXX)". Owner's load profiles need re-taking with this version.
+- **Story select (after DXT fix)**: up close the models are flat-shaded/faceted and face features misplaced (Cream's
+  eye a black hole), smooth in xemu and in gameplay. Hypothesis: Xbox NORMPACKED3 normals declared to the GPU as
+  FLOAT3 but the vertex buffer not CPU-patched -> garbage normals and shifted following elements (texcoords). The
+  trace now logs each draw's vertex layout (host elements + Xbox stream types, patch flag, strides).

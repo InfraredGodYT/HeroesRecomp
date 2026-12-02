@@ -500,7 +500,24 @@ void CopyTextureToGPU(GuestTexture* tex, const uint8_t* srcOverride)
 		}
 		else if (bCompressed)
 		{
-			memcpy(dstData, srcData, slice.srcRowPitch * slice.rowCount * slice.depth);
+			// Heroes fix (chrome-looking characters on Story select, garbled loading-screen panels, 2026-12-01):
+			// the upload buffer's rows are padded to PITCH_ALIGNMENT (256 bytes), so a single memcpy is only right when
+			// a block row is already a multiple of that. A 64-wide DXT1 row is 128 bytes: the GPU read every row twice
+			// as far apart (image squashed, then data past the texture). Copy block row by block row, like the
+			// uncompressed path below. Frame trace: guest copy (T<id>.guest) fine, GPU copy (T<id>.dds) squashed.
+			if (slice.srcRowPitch == slice.dstRowPitch)
+			{
+				memcpy(dstData, srcData, slice.srcRowPitch * slice.rowCount * slice.depth);
+			}
+			else
+			{
+				for (size_t i = 0; i < slice.rowCount * slice.depth; i++)
+				{
+					memcpy(dstData, srcData, slice.srcRowPitch);
+					srcData += slice.srcRowPitch;
+					dstData += slice.dstRowPitch;
+				}
+			}
 		}
 		else
 		{

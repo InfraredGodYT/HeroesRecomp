@@ -14,6 +14,8 @@
 // C++ notes: `namespace FrameTrace { ... }` groups these names like a Lua module table; `static` here means
 // "private to this file". std::unordered_map is a hash map (a Lua table keyed by pointer).
 
+namespace SamplingProfiler { void Toggle(); } // heroes/sampling_profiler.cpp
+
 namespace FrameTrace
 {
 	static bool s_keyWasDown = false;
@@ -25,7 +27,10 @@ namespace FrameTrace
 	static std::filesystem::path s_dir;
 	static std::vector<GuestBaseTexture*> s_textures;
 	static float s_vsPrev[X_D3DVS_CONSTREG_COUNT][4]; // last dumped vertex shader constants (reset per trace)
-	static std::set<uint64_t> s_vsHashes;              // programmable vertex shaders used in the traced frame
+	static std::set<uint64_t> s_vsHashes;
+	static const void* s_lastDecl = nullptr;            // last vertex declaration printed (reset per trace)
+	static uint32_t s_vsHandle = 0;                      // last SetVertexShader handle (for the Xbox vertex layout)
+	static VertexShaderMode s_vsMode = VertexShaderMode::FixedFunction;              // programmable vertex shaders used in the traced frame
 	static std::unordered_map<GuestBaseTexture*, int> s_ids;
 
 	struct Readback
@@ -117,6 +122,24 @@ namespace FrameTrace
 			s_pending = true;
 		s_keyWasDown = down;
 
+		// Heroes: F10 starts/stops the sampling profiler (heroes/sampling_profiler.cpp).
+		static bool s_f10WasDown = false;
+		const bool f10 = SDL_GetKeyboardState(nullptr)[SDL_SCANCODE_F10] != 0;
+		if (f10 && !s_f10WasDown)
+			SamplingProfiler::Toggle();
+		s_f10WasDown = f10;
+		// For unattended tests: HEROES_PROFILE_FRAMES=<start frame>,<stop frame>
+		static long s_profStart = -1, s_profStop = -1, s_profFrame = 0;
+		static const bool s_profParsed = [] {
+			if (const char* v = getenv("HEROES_PROFILE_FRAMES"))
+				sscanf(v, "%ld,%ld", &s_profStart, &s_profStop);
+			return true;
+		}();
+		(void)s_profParsed;
+		++s_profFrame;
+		if (s_profFrame == s_profStart || s_profFrame == s_profStop)
+			SamplingProfiler::Toggle();
+
 		// For unattended tests: HEROES_FRAMETRACE_AT=<frame number> records that frame without a key press.
 		static const long s_traceAt = [] { const char* v = getenv("HEROES_FRAMETRACE_AT"); return v ? atol(v) : -1L; }();
 		static long s_frame = 0;
@@ -142,6 +165,7 @@ namespace FrameTrace
 		s_ids.clear();
 		memset(s_vsPrev, 0, sizeof(s_vsPrev));
 		s_vsHashes.clear();
+		s_lastDecl = nullptr;
 		LOGFN("[frametrace] recording one frame into {}", s_dir.string());
 	}
 
@@ -176,6 +200,10 @@ namespace FrameTrace
 			}
 			break;
 		}
+		case RenderCommandType::SetVertexShader:
+			s_vsHandle = cmd.setVertexShader.handle;
+			s_vsMode = cmd.setVertexShader.type;
+			break;
 		case RenderCommandType::SetRenderTarget:
 			fprintf(s_log, "SetRenderTarget T%d\n", Id(cmd.setRenderTarget.renderTarget));
 			break;
@@ -270,6 +298,41 @@ namespace FrameTrace
 				const float* so = &c[HOST_D3DVS_SCREENSPACE_OFFSET_BASE * 4];
 				fprintf(s_log, " ssScale %.3g %.3g %.3g %.3g ssOffset %.3g %.3g %.3g %.3g", sc[0], sc[1], sc[2], sc[3],
 					so[0], so[1], so[2], so[3]);
+			}
+			// Vertex layout as the host feeds it (D3D9-style elements: stream/offset/type/usage), and whether the normal
+			// was a packed Xbox NORMPACKED3 kept as R11G11B10. Printed when the declaration changes.
+			if (ps.vertexDeclaration != s_lastDecl && Valid(ps.vertexDeclaration))
+			{
+				s_lastDecl = ps.vertexDeclaration;
+				const GuestVertexDeclaration* d = ps.vertexDeclaration;
+				fprintf(s_log, "\n    decl %016llX packedNormal %d:", (unsigned long long)d->hash, d->hasR11G11B10Normal);
+				for (uint32_t i = 0; i < d->vertexElementCount && d->vertexElements; i++)
+				{
+					const auto& e = d->vertexElements[i];
+					if (e.Stream == 0xFF)
+						break;
+					fprintf(s_log, " [s%u +%u type %u usage %u/%u]", e.Stream, e.Offset, e.Type, e.Usage, e.UsageIndex);
+				}
+				// Xbox side: per stream, whether the host converts it on the CPU (patch), the host stride, and each
+				// element's Xbox type/size (e.g. 0x16 = NORMPACKED3, 4 bytes, expanded to FLOAT3).
+				if (s_vsHandle != 0)
+				{
+					auto* host = XSR_HostGetVertexDeclaration((size_t)g_memory.Translate(s_vsHandle),
+						s_vsMode == VertexShaderMode::FixedFunction);
+					if (host != nullptr)
+					{
+						for (UINT st = 0; st < host->NumberOfVertexStreams && st < X_VSH_MAX_STREAMS; st++)
+						{
+							const auto& info = host->VertexStreams[st];
+							fprintf(s_log, "\n      xbox stream %u (index %u): patch %d host stride %u:", st, info.XboxStreamIndex,
+								info.NeedPatch, info.HostVertexStride);
+							for (DWORD el = 0; el < info.NumberOfVertexElements && el < X_VSH_MAX_ATTRIBUTES; el++)
+								fprintf(s_log, " [xbox 0x%X %ub -> host %u %ub]", info.VertexElements[el].XboxType,
+									info.VertexElements[el].XboxByteSize, info.VertexElements[el].HostDataType,
+									info.VertexElements[el].HostByteSize);
+						}
+					}
+				}
 			}
 			// Programmable (VS type 2) draws: dump the vertex shader constants they read. The first such draw lists every
 			// non-zero register; later ones only the registers that changed. Xbox numbering: c-96..c95 (host index
