@@ -582,3 +582,16 @@ added; the other hits were constants or data.
   eye a black hole), smooth in xemu and in gameplay. Hypothesis: Xbox NORMPACKED3 normals declared to the GPU as
   FLOAT3 but the vertex buffer not CPU-patched -> garbage normals and shifted following elements (texcoords). The
   trace now logs each draw's vertex layout (host elements + Xbox stream types, patch flag, strides).
+- **Vertex buffer cache keyed by layout (fix, 2026-12-02)**: Story select draws the same character vertex bytes
+  with two layouts (position+normal, stride 24 after patching; position+normal+texcoord, stride 32). The static VB
+  cache (GetGuestVertexBufferIndexed) was keyed by a hash of the Xbox bytes only, so whichever pass came first
+  decided the converted layout for both: faceted shading and misplaced face textures. The key now also covers
+  the Xbox/host strides and the stream's element types. (Layouts are the same in Story select and the special stage;
+  NORMPACKED3 conversion itself checked correct.)
+- **Load profiles with call chains**: Story select "load" read only ~17 small chunks in ~8 s; the main thread spends
+  ~95% in the 60 Hz present pacing, running the menu state machine (sub_464A0: per-frame update of the current menu
+  screen until it reports done) and the main loop (sub_69A00); CRI threads (sub_2ED960) wait on the emulated vblank.
+  Nothing stalls; the load advances once per frame. Next: owner times the same loads in xemu for a baseline before
+  changing anything.
+- tracecheck.py: `mapped=1` textures (written through the host lock buffer) always differ from their stale guest
+  Data; that is expected, not an upload bug.

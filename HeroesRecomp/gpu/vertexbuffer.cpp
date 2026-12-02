@@ -2,6 +2,7 @@
 #include <kernel/function.h>
 #include <gpu/video.h>
 #include <gpu/vertexbuffer.h>
+#include <gpu/vertexshader.h>
 #include <rapidhash.h>
 #include <xxHashMap.h>
 
@@ -212,14 +213,30 @@ GuestBuffer* GetGuestVertexBufferIndexed(int i, uint32_t minIdx, uint32_t maxIdx
 			trustedRanges.push_back({ rangeOffset, rangeLength, hash });
 	}
 
-	auto& bufferCache = g_indexedVertexBufferCache[hash];
+	// Heroes fix (faceted Story select characters with misplaced faces, 2026-12-02): the same vertex bytes are drawn
+	// with different vertex layouts (e.g. a position+normal pass and a position+normal+texcoord pass over one
+	// buffer). The converted host buffer depends on the layout (patched element types, host stride), but the cache was
+	// keyed by the bytes alone, so the second pass reused a buffer converted for the first layout and read it with the
+	// wrong stride. Mix the layout into the key. (`hash` stays the content hash for the trusted-range bookkeeping.)
+	uint64_t layoutKey = (uint64_t(originalStride) << 32) | alignedStride;
+	if (auto* decl = XSR_HostGetVertexDeclaration((size_t)g_memory.Translate(g_VertexShader_Handle),
+		g_Xbox_VertexShaderMode == VertexShaderMode::FixedFunction))
+	{
+		const auto& info = decl->VertexStreams[i];
+		layoutKey = rapidhash_withSeed(&info.NeedPatch, sizeof(info.NeedPatch), layoutKey);
+		for (DWORD el = 0; el < info.NumberOfVertexElements && el < X_VSH_MAX_ATTRIBUTES; el++)
+			layoutKey = rapidhash_withSeed(&info.VertexElements[el].XboxType, sizeof(UINT), layoutKey);
+	}
+	const uint64_t cacheKey = hash ^ (layoutKey * 0x9E3779B97F4A7C15ull);
+
+	auto& bufferCache = g_indexedVertexBufferCache[cacheKey];
 	if (bufferCache == nullptr)
 	{
 		uint8_t* HostVertexData = ApplyVertexPatch(pXboxVertexData, i, usedVertices, originalStride, alignedStride);
 		const size_t size = usedVertices * alignedStride;
 		auto newBuffer = CreateVertexBuffer(size);
 
-		newBuffer->hash = hash;
+		newBuffer->hash = cacheKey;
 		if (HostVertexData == nullptr) //if patch didn't happen simply copy the vertex as they are
 		{
 			newBuffer->mappedMemory = g_userHeap.AllocPhysical(newBuffer->dataSize, 0x10);
@@ -235,7 +252,7 @@ GuestBuffer* GetGuestVertexBufferIndexed(int i, uint32_t minIdx, uint32_t maxIdx
 		// Publish only after the upload is queued, so another thread can
 		// never draw with a buffer whose GPU copy is not on the queue yet.
 		auto& vbDerived = VBsList[g_Xbox_SetStreamSource[i].VertexBuffer];
-		DerivedVertexBuffer newDerivedVB = { newBuffer, hash };
+		DerivedVertexBuffer newDerivedVB = { newBuffer, cacheKey }; // FreeVB erases the cache entry by this key
 		vbDerived.push_back(newDerivedVB);
 
 		bufferCache = newBuffer;
