@@ -211,6 +211,19 @@ namespace FrameTrace
 				fprintf(s_log, " | s%d c%u(%u,%u) a%u(%u,%u) tci 0x%X", stage, sc.color_op[stage], sc.color_arg1[stage],
 					sc.color_arg2[stage], sc.alpha_op[stage], sc.alpha_arg1[stage], sc.alpha_arg2[stage], sc.TEXCOORDINDEX[stage]);
 			}
+			// DrawPrimitiveUP carries its vertices in the command: print the first vertex's raw dwords (position,
+			// colours, texcoords depending on the format) to spot e.g. a zero diffuse alpha.
+			if (cmd.type == RenderCommandType::DrawPrimitiveUP && cmd.drawPrimitiveUP.vertexStreamZeroData != nullptr)
+			{
+				const uint32_t stride = std::min(cmd.drawPrimitiveUP.vertexStreamZeroStride, 48u);
+				fprintf(s_log, " | v0 stride %u:", cmd.drawPrimitiveUP.vertexStreamZeroStride);
+				for (uint32_t i = 0; i + 4 <= stride; i += 4)
+				{
+					uint32_t dword;
+					memcpy(&dword, cmd.drawPrimitiveUP.vertexStreamZeroData + i, 4);
+					fprintf(s_log, " %08X", dword);
+				}
+			}
 			fprintf(s_log, "\n");
 			break;
 		}

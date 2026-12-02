@@ -5543,6 +5543,18 @@ static void FlushRenderStateForMainThread(LocalRenderCommandQueue& queue)
 			cmd.SetTextureStageState.D3DTSS_ALPHAARG1 = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_ALPHAARG1];
 			cmd.SetTextureStageState.D3DTSS_ALPHAARG2 = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_ALPHAARG2];
 			cmd.SetTextureStageState.D3DTSS_RESULTARG = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_RESULTARG];
+
+			// Heroes fix (movie black behind subtitles, frame trace 2026-12-01): these fields were never filled, so the
+			// render thread used whatever an earlier command left in the reused queue slot (TEXCOORDINDEX read
+			// 0xA1E4CAD8). A "generated" texcoord index skips the pixel->normalized scale of LINEAR textures, so the
+			// 720x480 movie was sampled far outside the image (clamped black edge).
+			cmd.SetTextureStageState.D3DTSS_TEXCOORDINDEX = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_TEXCOORDINDEX];
+			cmd.SetTextureStageState.D3DTSS_BUMPENVMAT00 = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_BUMPENVMAT00];
+			cmd.SetTextureStageState.D3DTSS_BUMPENVMAT01 = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_BUMPENVMAT01];
+			cmd.SetTextureStageState.D3DTSS_BUMPENVMAT11 = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_BUMPENVMAT11];
+			cmd.SetTextureStageState.D3DTSS_BUMPENVMAT10 = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_BUMPENVMAT10];
+			cmd.SetTextureStageState.D3DTSS_BUMPENVLSCALE = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_BUMPENVLSCALE];
+			cmd.SetTextureStageState.D3DTSS_BUMPENVLOFFSET = (uint32_t)g_texture_stage_states[i * X_D3DTSS_MAX + X_D3DTSS_BUMPENVLOFFSET];
 		}
 
 		memcpy(g_dirty_texture_stage_states, (uint32_t*)g_texture_stage_states, sizeof(uint32_t) * 128);

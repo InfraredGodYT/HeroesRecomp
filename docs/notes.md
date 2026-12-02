@@ -501,3 +501,22 @@ added; the other hits were constants or data.
 - **Story select models**: their textures read back correctly (trace 0 contact sheet). Most skinned draws
   (VS type 2, shaders from ShadowRecomp's prebuilt cache, hash 0 in the trace) have no texture bound. Open: compare
   with xemu; suspects are lighting/env-map constants and textures bound through unhooked paths.
+- **Save not found after restart**: the host's `u:\*` save search (XFindFirstFile) only reported a save if Shadow's
+  `Save.dat` existed. Heroes writes the stock XAPI layout (save/SaveMeta.xbx + save/SAVEDATA); the search now also
+  accepts SaveMeta.xbx.
+- **Movie tear is not in the data**: a temporary check compared every movie frame at unlock with the previous one:
+  1,200 frames, all fully changed, none partial. Frame traces also show the movie texture and the frame untorn. So
+  it is presentation: D3D12 presents with SyncInterval 0 when present-wait is available (plume), relying on DWM.
+  Next: compare with GraphicsAPI = "Vulkan".
+- **Black behind subtitles**: the movie texture is complete with alpha 255, drawn with the same blend state as in
+  the intro (which shows). Suspects: texture-stage state left over from the subtitle font, or vertex alpha 0. The
+  frame trace now logs stage 0/1 combiner state and the first DrawPrimitiveUP vertex.
+- **Save/load milestone reached** (owner, 2026-12-01): save created, found and loaded after a restart.
+- **Uninitialized TEXCOORDINDEX / BUMPENV in SetTextureStageState commands** (ShadowRecomp host): the game-thread
+  flush copied ADDRESS*/filters/COLOR*/ALPHA*/RESULTARG but never TEXCOORDINDEX or BUMPENV*, so the render thread
+  used leftovers from the reused queue slot (traces: 0xA1E4CAD8, 0x96340B10, ...). A "generated" value skips the
+  linear-texture texcoord scale (movie sampled outside the image -> black behind subtitles) and drives env-map
+  texcoord generation (likely the glossy/faceted Story select characters). Now copied from the guest stage array.
+- **Loading-screen side panels**: drawn from two 32x32 DXT1 textures (T2/T5 in that trace) whose Xbox header says
+  32x32; the striped/garbled look is in the texture itself. Needs the xemu reference to tell whether the size or the
+  content is wrong.
