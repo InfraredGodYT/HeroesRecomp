@@ -520,3 +520,26 @@ added; the other hits were constants or data.
 - **Loading-screen side panels**: drawn from two 32x32 DXT1 textures (T2/T5 in that trace) whose Xbox header says
   32x32; the striped/garbled look is in the texture itself. Needs the xemu reference to tell whether the size or the
   content is wrong.
+- Frame trace now also saves `T<id>.guest` (mip 0 from guest memory) and works on Vulkan (checked with
+  `HEROES_FRAMETRACE_AT=900`). `tools/xbe_tools/xbtex.py` decodes it (DXT1/3/5, swizzled A8R8G8B8/X8R8G8B8, P8 as
+  indices); verified identical to the GPU copy for 512x512, 256x512 and 128x16 textures.
+- Loading-screen reference (Dolphin): left panel plain red, bottom band plain blue. Ours draws 32x32 DXT1 textures
+  whose top rows are the right solid colour and the rest garbage. All 1-level 32x32 DXT1 textures in the disc's
+  loose TXDs have full 512-byte data; the panel textures are probably in a PRS-compressed .one.
+- **Movie black behind subtitles (real cause)**: UpdateHostTextureScaling runs on the RENDER thread but wrote the
+  linear-texture texcoord scales through CopyVertexShaderConstant into the GAME thread's constant array, uploaded
+  at the game thread's next flush. In a cutscene the subtitle font's SetTexture (swizzled, scale 1) overwrote the
+  movie's 720x480 scale first. Scales now go straight into the render thread's constant banks and are recomputed
+  per draw. (The TEXCOORDINDEX fix above was also needed but was not the cause.)
+- **Inline push-buffer draws were dropped**: Heroes' three BeginPush users (RenderWare clear-with-quads sub_2AD8B0,
+  RwRasterRender sub_2B8D70, Im3D < 8 KB sub_2BC0E0) push NV2A SET_BEGIN_END + INLINE_ARRAY; the host's EndPush freed
+  the buffer unread. EndPush now decodes those two methods into DrawPrimitiveUP (Shadow hooks the same three spots
+  with address-specific midasm hooks: ClearWithQuads, RasterRenderQuad, _XbSubmitNode, never ported).
+- **Story select shading (open)**: textures and stage state are now valid; most character parts are untextured and
+  coloured by the skinning vertex shader (v4 diffuse absent -> default), and shiny parts use VS-computed reflection
+  texcoords (stage 1, TCI 1). Wrong colours/facets therefore point at the skin VS constants (lights, material, view
+  matrices) or a mismatched shader from ShadowRecomp's prebuilt cache (hash 0 in traces). Next: log VS constants
+  per skinned draw. Shadow's skin material/light hook (_rpSkinXboxSetMaterialColor, push-buffer constants) has no
+  Heroes counterpart: Heroes' code never emits that push pattern.
+- **Tearing** also on Vulkan per owner's monitor photo; VSync reaches both swap chains (D3D12 no tearing flag,
+  Vulkan mailbox/FIFO). Movie data and rendered frames verified untorn. Open: driver/display side.

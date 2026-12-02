@@ -210,10 +210,60 @@ uint32_t D3DDevice_BeginPush(DWORD Count)
 	return g_memory.MapVirtual(pRet);
 }
 
+// Heroes: draw what the game pushed inline. The three BeginPush callers in Heroes (all RenderWare) push NV2A
+// "begin primitive" (method 0x17FC) + "inline vertex array" (0x1818) commands instead of calling a Draw function:
+//   sub_2AD8B0 camera clear with quads (Shadow: ClearWithQuadsMidAsmHook)
+//   sub_2B8D70 RwRasterRender screen quad (Shadow: RasterRenderQuadMidAsmHook)
+//   sub_2BC0E0 Im3D batches under 8 KB (Shadow: _XbSubmitNodeMidAsmHook, "homing attack / spin dash aura, shooting")
+// Shadow hooks each function at a fixed address; here the buffer itself is decoded when the game ends the push, so
+// all three (and anything else using the same commands) are covered. Before this, everything pushed was dropped.
+// The vertex layout is the current FVF (set with SetVertexShader before BeginPush, as the XDK requires).
+// NV2A command header: bits 2-12 method, bits 18-28 dword count, bit 30 = same method repeated (non-increasing).
+static void Heroes_DrawPushedPrimitives(const uint32_t* p, const uint32_t* end)
+{
+	constexpr uint32_t NV097_SET_BEGIN_END = 0x17FC, NV097_INLINE_ARRAY = 0x1818;
+	uint32_t primitive = 0;
+	while (p < end)
+	{
+		const uint32_t header = *p++;
+		const uint32_t method = header & 0x1FFC;
+		const uint32_t count = (header >> 18) & 0x7FF;
+		if (p + count > end)
+			break;
+
+		if (method == NV097_SET_BEGIN_END && count >= 1)
+		{
+			primitive = p[0]; // 0 = end
+		}
+		else if (method == NV097_INLINE_ARRAY && primitive != 0 && count != 0)
+		{
+			const DWORD stride = GetStrideFromVertexDeclaration(XSR_HostGetVertexDeclaration(
+				(size_t)g_memory.Translate(g_VertexShader_Handle), g_Xbox_VertexShaderMode == VertexShaderMode::FixedFunction));
+			static int s_drawLogs = 0;
+			if (s_drawLogs++ < 5)
+				LOGFN("EndPush: inline draw, primitive {} with {} dwords, FVF stride {}", primitive, count, stride);
+			if (stride != 0)
+			{
+				drawCompositeRT = true;
+				DrawPrimitiveUP((X_D3DPRIMITIVETYPE)primitive, count * 4 / stride, (void*)p, stride);
+				drawCompositeRT = false;
+			}
+		}
+		else if (header != 0)
+		{
+			static int s_logged = 0;
+			if (s_logged++ < 5)
+				LOGFN_WARNING("EndPush: NV2A method 0x{:04X} (count {}) not emulated", method, count);
+		}
+		p += count;
+	}
+}
+
 void D3DDevice_EndPush(DWORD* pPush)
 {
 	if (pPush && g_beginPush)
 	{
+		Heroes_DrawPushedPrimitives((const uint32_t*)g_beginPush, (const uint32_t*)pPush);
 		g_userHeap.Free(g_beginPush);
 		g_beginPush = nullptr;
 	}

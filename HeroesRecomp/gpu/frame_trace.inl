@@ -75,6 +75,27 @@ namespace FrameTrace
 		if (t->type == ResourceType::Texture || t->type == ResourceType::VolumeTexture)
 		{
 			auto* tex = static_cast<GuestTexture*>(t);
+			// Also save the game's own copy of mip 0 from guest memory (T<id>.guest, raw Xbox layout: swizzled or
+			// DXT blocks), to tell a wrong upload (guest copy fine, GPU copy wrong) from wrong data in memory.
+			const uint32_t format = (t->guestResource.Format >> 8) & 0xFF;
+			const uint32_t data = t->guestResource.Data;
+			uint32_t bytes = 0;
+			if (format == 0x0C) // DXT1
+				bytes = std::max(1u, t->g_width / 4) * std::max(1u, t->g_height / 4) * 8;
+			else if (format == 0x0E || format == 0x0F) // DXT3/DXT5 (DXT2/4 share codes)
+				bytes = std::max(1u, t->g_width / 4) * std::max(1u, t->g_height / 4) * 16;
+			else
+				bytes = t->g_width * t->g_height * ((XBFormatBitsPerPixel((X_D3DFORMAT)format) + 7) / 8);
+			if (data != 0 && bytes != 0 && bytes <= 16u * 1024 * 1024)
+			{
+				// Physical memory is mirrored at 0x80000000 on the Xbox; Data holds a physical offset.
+				const uint8_t* src = g_memory.base + (data | 0x80000000u);
+				if (FILE* f = fopen((s_dir / fmt::format("T{}.guest", id)).string().c_str(), "wb"))
+				{
+					fwrite(src, 1, bytes, f);
+					fclose(f);
+				}
+			}
 			fprintf(s_log, " rt=%d fmv=%d mapped=%d live %ux%u", tex->isRenderTarget, tex->isFmv,
 				tex->mappedMemory != nullptr, tex->liveWidth, tex->liveHeight);
 		}
@@ -93,6 +114,12 @@ namespace FrameTrace
 		if (down && !s_keyWasDown && !s_active)
 			s_pending = true;
 		s_keyWasDown = down;
+
+		// For unattended tests: HEROES_FRAMETRACE_AT=<frame number> records that frame without a key press.
+		static const long s_traceAt = [] { const char* v = getenv("HEROES_FRAMETRACE_AT"); return v ? atol(v) : -1L; }();
+		static long s_frame = 0;
+		if (++s_frame == s_traceAt && !s_active)
+			s_pending = true;
 	}
 
 	static void BeginIfPending()
@@ -210,6 +237,20 @@ namespace FrameTrace
 			{
 				fprintf(s_log, " | s%d c%u(%u,%u) a%u(%u,%u) tci 0x%X", stage, sc.color_op[stage], sc.color_arg1[stage],
 					sc.color_arg2[stage], sc.alpha_op[stage], sc.alpha_arg1[stage], sc.alpha_arg2[stage], sc.TEXCOORDINDEX[stage]);
+			}
+			// Non-fixed-function draws (passthrough / programmable) read these from the programmable constant bank:
+			// which vertex registers use a default value instead of vertex data (v0 position, v3 diffuse, v9 texcoord
+			// 0...), and the screen-space scale/offset that reverseScreenspaceTransform undoes.
+			if (!isFixed)
+			{
+				const float* c = reinterpret_cast<const float*>(g_vertexShaderConstants);
+				fprintf(s_log, " | vdef");
+				for (int i = 0; i < 16; i++)
+					fprintf(s_log, "%d", c[HOST_D3DVS_CONSTREG_VREGDEFAULTS_FLAG_BASE * 4 + i] != 0.0f ? 1 : 0);
+				const float* sc = &c[HOST_D3DVS_SCREENSPACE_SCALE_BASE * 4];
+				const float* so = &c[HOST_D3DVS_SCREENSPACE_OFFSET_BASE * 4];
+				fprintf(s_log, " ssScale %.3g %.3g %.3g %.3g ssOffset %.3g %.3g %.3g %.3g", sc[0], sc[1], sc[2], sc[3],
+					so[0], so[1], so[2], so[3]);
 			}
 			// DrawPrimitiveUP carries its vertices in the command: print the first vertex's raw dwords (position,
 			// colours, texcoords depending on the format) to spot e.g. a zero diffuse alpha.

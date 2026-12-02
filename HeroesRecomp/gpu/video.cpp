@@ -4833,7 +4833,23 @@ void UpdateHostTextureScaling(GuestTexture* tex, const bool isFixedFunc)
 	// textures like we do right now).
 	// 
 
-	CopyVertexShaderConstant(HOST_D3DVS_TEXTURES_SCALE_BASE, (DWORD*)texcoordScales.data(), HOST_D3DVS_TEXTURES_SCALE_SIZE);
+	// Heroes fix (movie black behind subtitles, frame trace 2026-12-01): this runs on the RENDER thread, but
+	// CopyVertexShaderConstant writes the GAME thread's constant array, which reaches the GPU only at the game
+	// thread's next flush. By then a later SetTexture had overwritten it: in a cutscene the subtitle font (swizzled,
+	// scale 1) replaced the movie's 720x480 scale, so the movie's pixel texcoords were used unscaled and sampled the
+	// clamped black edge. Write the render thread's own constant banks (both: passthrough/programmable and fixed).
+	bool changed = false;
+	for (uint32_t* bank : { g_vertexShaderConstants, g_vertexShaderConstantsFixed })
+	{
+		uint32_t* dst = &bank[HOST_D3DVS_TEXTURES_SCALE_BASE * 4];
+		if (memcmp(dst, texcoordScales.data(), sizeof(float) * 4 * HOST_D3DVS_TEXTURES_SCALE_SIZE) != 0)
+		{
+			memcpy(dst, texcoordScales.data(), sizeof(float) * 4 * HOST_D3DVS_TEXTURES_SCALE_SIZE);
+			changed = true;
+		}
+	}
+	if (changed)
+		g_dirtyStates.vertexShaderConstants = true;
 }
 
 static void SetTextureInRenderThread(uint32_t index, GuestTexture* texture, const bool isFixed = false)
@@ -5633,6 +5649,10 @@ static void FlushRenderStateForRenderThread()
 	{
 		commandList->setDepthBias(g_depthBias, 0.0f, g_slopeScaledDepthBias);
 	}
+
+	// Heroes: recompute the linear-texture texcoord scales for this draw (they depend on the bound textures and on
+	// TEXCOORDINDEX, which can change after SetTexture); marks the constants dirty only when they changed.
+	UpdateHostTextureScaling(nullptr, isFixed);
 
 	if (g_dirtyStates.vertexShaderConstants)
 	{
