@@ -547,3 +547,11 @@ added; the other hits were constants or data.
   which overrides the swap chain on D3D12 and Vulkan. Visible in movies (30 fps, large frame-to-frame changes), barely
   in 60 fps gameplay. Fix: per-program setting for HeroesRecomp.exe = "Use the 3D application setting".
   When a tester reports tearing, ask about driver V-Sync overrides first.
+- **Story select chrome look (investigation, 2026-12-01)**: `tools/xbe_tools/vshdis.py` disassembles the Xbox VS
+  programs the trace now saves (vs_<hash>.bin). Main skin shader DFAE999D: 2-bone skinning (v1 weights, v2 indices,
+  bone palette c[-88..]), WVP c[-95..-92] + offset c[-96], lighting oD0 = c[95] (material) * (c[-91] ambient +
+  c[-89] light colour * max(0, -N.c[-90])). Same shaders in Story select and Seaside Hill; lighting constants sane in
+  both. Story select frame shows chrome-like reflections (Knuckles' head, Sonic's quills): parts drawn with shader
+  CEE36C8C (stage 0 diffuse*tex, stage 1 env map * TFACTOR, oT1 from c[93]/c[94]). Ruled out: render-state indices
+  (no state added after XDK 5000), NORMPACKED3 conversion, missing oT outputs, eye texture matrices (identity).
+  Next: trace now logs TFACTOR and all 4 stages incl. arg0/result.

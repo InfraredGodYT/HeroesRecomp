@@ -237,11 +237,26 @@ namespace FrameTrace
 			// Texture stage combiner (D3DTSS values as the game set them): color op(arg1,arg2) / alpha op(arg1,arg2),
 			// texcoord index (high bits = texcoord generation, e.g. 0x30000 camera-space reflection for env maps).
 			const auto& sc = g_sharedConstants;
-			for (int stage = 0; stage < 2; stage++)
+			// Format: s<stage> c<op>(arg1,arg2[,arg0]) a<op>(...) [->result] tci <index>; stages after the first
+			// disabled one (op 1) are not shown. Xbox D3DTOP: 1 disable, 2 selectarg1, 3 selectarg2, 4 modulate,
+			// 7 add, 23 multiplyadd, 24 lerp; D3DTA: 0 diffuse, 1 current, 2 texture, 3 tfactor, 4 specular, 5 temp.
+			for (int stage = 0; stage < 4; stage++)
 			{
-				fprintf(s_log, " | s%d c%u(%u,%u) a%u(%u,%u) tci 0x%X", stage, sc.color_op[stage], sc.color_arg1[stage],
-					sc.color_arg2[stage], sc.alpha_op[stage], sc.alpha_arg1[stage], sc.alpha_arg2[stage], sc.TEXCOORDINDEX[stage]);
+				fprintf(s_log, " | s%d c%u(%u,%u", stage, sc.color_op[stage], sc.color_arg1[stage], sc.color_arg2[stage]);
+				if (sc.color_op[stage] == 23 || sc.color_op[stage] == 24)
+					fprintf(s_log, ",%u", sc.color_arg0[stage]);
+				fprintf(s_log, ") a%u(%u,%u", sc.alpha_op[stage], sc.alpha_arg1[stage], sc.alpha_arg2[stage]);
+				if (sc.alpha_op[stage] == 23 || sc.alpha_op[stage] == 24)
+					fprintf(s_log, ",%u", sc.alpha_arg0[stage]);
+				fprintf(s_log, ")");
+				if (sc.result_arg[stage] != 1) // 1 = current (default)
+					fprintf(s_log, "->%u", sc.result_arg[stage]);
+				fprintf(s_log, " tci 0x%X", sc.TEXCOORDINDEX[stage]);
+				if (sc.color_op[stage] == 1)
+					break;
 			}
+			fprintf(s_log, " | tfactor %.3f %.3f %.3f %.3f", sc.TextureFactor[0], sc.TextureFactor[1], sc.TextureFactor[2],
+				sc.TextureFactor[3]);
 			// Non-fixed-function draws (passthrough / programmable) read these from the programmable constant bank:
 			// which vertex registers use a default value instead of vertex data (v0 position, v3 diffuse, v9 texcoord
 			// 0...), and the screen-space scale/offset that reverseScreenspaceTransform undoes.
