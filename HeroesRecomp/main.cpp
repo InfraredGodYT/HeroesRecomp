@@ -199,6 +199,8 @@ static void AbortCrashDump(int)
 }
 #endif
 
+void HeroesInitKernelDataExports(); // heroes/kernel_stubs.cpp
+
 int main(int argc, char* argv[])
 {
 #ifdef _WIN32
@@ -425,6 +427,9 @@ int main(int argc, char* argv[])
 #if 0 // HEROES-TODO: Shadow's Discord presence (reads Shadow variables; Discord app ID is ShadowRecomp's)
     RichPresence::ShadowRpc::Start();
 #endif // HEROES-TODO
+
+    // Heroes: kernel data exports the game reads through the thunk table (KeTickCount), heroes/kernel_stubs.cpp
+    HeroesInitKernelDataExports();
 
     //launch the Start function of the game
     isHostThread = true;

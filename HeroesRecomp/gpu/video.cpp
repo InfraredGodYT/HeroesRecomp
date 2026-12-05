@@ -4331,9 +4331,17 @@ static void FlushViewport(const bool isFixed)
 	// fullscreen quads stop half a guest pixel short of the edge. This is handled by a separate fix in the Pixel Shader.
 	// The backbuffer is the only exception since nothing sample it.
 
+	// Heroes (2026-12-04, stray lines beside dialog letters): with an upscaled target, whole guest coordinates land
+	// exactly on host pixel centres, so a quad edge at x=109 runs through a pixel centre. The pixel is covered
+	// (top-left rule), and its texcoord should be exactly the edge value (192/512), but the GPU's interpolation can come
+	// out a hair under it. A nearest-filtered sample then reads the neighbouring texel (the next glyph cell of the
+	// font atlas). The Xbox evaluates that sample exactly. Moving the viewport up-left by 1/32 host pixel (on the
+	// rasterizer's 1/256 sub-pixel grid) puts every such pixel centre just inside the edge: coverage is unchanged
+	// (left/top edges still included, right/bottom still excluded) and the texcoord lands on the right texel.
+	constexpr float kEdgeTieBias = 1.0f / 32.0f;
 	const bool isBackBuffer = (g_renderTarget == g_backBuffer);
-	const float halfPixelX = isBackBuffer ? 0.5f : 0.5f * scaleX;
-	const float halfPixelY = isBackBuffer ? 0.5f : 0.5f * scaleY;
+	const float halfPixelX = (isBackBuffer ? 0.5f : 0.5f * scaleX) - kEdgeTieBias;
+	const float halfPixelY = (isBackBuffer ? 0.5f : 0.5f * scaleY) - kEdgeTieBias;
 
 	viewport.x += halfPixelX;
 	viewport.y += halfPixelY;

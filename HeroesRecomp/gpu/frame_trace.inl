@@ -266,6 +266,13 @@ namespace FrameTrace
 				if (stageIds[stage] >= 0)
 					fprintf(s_log, " %d:T%d", stage, stageIds[stage]);
 			}
+			// Stage 0 sampler as the host uses it: filter (min/mag/mip, plume RenderFilter: 0 nearest, 1 linear) and
+			// address mode (plume RenderTextureAddressMode: 1 wrap, 2 mirror, 3 clamp, 4 border).
+			{
+				const auto& sd = g_samplerDescs[0];
+				fprintf(s_log, " smp0 f%d/%d/%d a%d/%d", (int)sd.minFilter, (int)sd.magFilter, (int)sd.mipmapMode,
+					(int)sd.addressU, (int)sd.addressV);
+			}
 			// Texture stage combiner (D3DTSS values as the game set them): color op(arg1,arg2) / alpha op(arg1,arg2),
 			// texcoord index (high bits = texcoord generation, e.g. 0x30000 camera-space reflection for env maps).
 			const auto& sc = g_sharedConstants;
@@ -360,13 +367,20 @@ namespace FrameTrace
 			// colours, texcoords depending on the format) to spot e.g. a zero diffuse alpha.
 			if (cmd.type == RenderCommandType::DrawPrimitiveUP && cmd.drawPrimitiveUP.vertexStreamZeroData != nullptr)
 			{
-				const uint32_t stride = std::min(cmd.drawPrimitiveUP.vertexStreamZeroStride, 48u);
-				fprintf(s_log, " | v0 stride %u:", cmd.drawPrimitiveUP.vertexStreamZeroStride);
-				for (uint32_t i = 0; i + 4 <= stride; i += 4)
+				// Small draws (sprites, glyph quads: 4 vertices) print every vertex, so the quad's screen rectangle and
+				// texcoord range can be checked against the texture.
+				const uint32_t fullStride = cmd.drawPrimitiveUP.vertexStreamZeroStride;
+				const uint32_t stride = std::min(fullStride, 48u);
+				const uint32_t vertices = (count <= 4 && fullStride != 0) ? std::min(count, cmd.drawPrimitiveUP.vertexStreamZeroSize / fullStride) : 1;
+				for (uint32_t v = 0; v < std::max(vertices, 1u); v++)
 				{
-					uint32_t dword;
-					memcpy(&dword, cmd.drawPrimitiveUP.vertexStreamZeroData + i, 4);
-					fprintf(s_log, " %08X", dword);
+					fprintf(s_log, " | v%u stride %u:", v, fullStride);
+					for (uint32_t i = 0; i + 4 <= stride; i += 4)
+					{
+						uint32_t dword;
+						memcpy(&dword, cmd.drawPrimitiveUP.vertexStreamZeroData + v * fullStride + i, 4);
+						fprintf(s_log, " %08X", dword);
+					}
 				}
 			}
 			fprintf(s_log, "\n");

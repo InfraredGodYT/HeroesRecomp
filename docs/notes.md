@@ -614,3 +614,27 @@ added; the other hits were constants or data.
      bound.
   Found with: steps capture, trace `ds`/`func` fields, [rtdepth] host stacks (RtlCaptureStackBackTrace: recompiled code
   doesn't store guest return addresses), [camz] camera z-buffer log.
+- **Frozen game clock (fix, 2026-12-03)**: kernel *data* exports are variables read through the kernel thunk table
+  (0x386620). Nothing filled KeTickCount's slot (0x3866A0), so it kept the marker 0x8000009C and the game's
+  GetTickCount (sub_278215, `return *(*0x3866A0)`) read a constant: the game's millisecond clock never moved.
+  Shadow hooks its own GetTickCount (sub_388458) instead. Now the slot points at a guest variable that a host thread
+  updates every ~1 ms with a high-resolution timer (heroes/kernel_stubs.cpp, called from main.cpp before the entry
+  point). Other data exports Heroes imports (all unfilled, all constant on hardware): LaunchDataPage, XboxHDKey,
+  XboxSignatureKey, XboxAlternateSignatureKeys, HalDiskCachePartitionCount, XboxHardwareInfo, ExEventObjectType,
+  XeImageFileName, HalBootSMCVideoMode, XePublicKeyData, XboxKrnlVersion, PsThreadObjectType, IdexChannelObject.
+- Read sites during loads (deeper stacks): texture reads come in fast bursts on the main thread (0.2-0.3 ms apart);
+  most of a load is spent with nothing to read, which fits game logic timed with the frozen GetTickCount.
+
+### 2026-12-04: stray vertical lines beside dialog letters (fixed)
+- The dialog font is a 512×512 P8 atlas (24×24 cells, packed edge to edge, nearest filter, clamp) that the game fills as
+  letters are needed. One cell is solid white (probably the line-break character: stored but never drawn).
+- Each letter is drawn twice: a black shadow quad at (x+2, y+2) and the white letter at (x, y), with exact integer
+  positions and texcoords (frame trace with all four vertices).
+- Cause: on the 3× upscaled backbuffer, whole guest coordinates fall exactly on host pixel centres. The pixel on a quad's
+  left edge is covered (top-left rule), but its interpolated texcoord came out a hair under the edge value
+  (191.99998 instead of 192), so nearest sampling read the neighbouring cell's last column.
+  The Xbox evaluates the sample exactly.
+- Fix: `FlushViewport` moves the host viewport up-left by 1/32 host pixel (`kEdgeTieBias`). Edge ties land just inside
+  the quad, and coverage of exact edges is unchanged.
+- Frame trace now logs stage 0's sampler (`smp0 f<min>/<mag>/<mip> a<u>/<v>`, plume enums) and every vertex of
+  DrawPrimitiveUP draws with up to 4 vertices.

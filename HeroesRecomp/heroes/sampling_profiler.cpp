@@ -197,17 +197,18 @@ namespace LoadProfile
 	struct ReadSite
 	{
 		uint64_t count = 0, bytes = 0, lastNs = 0, gapNs = 0, gaps = 0;
+		uint32_t thread = 0; // OS thread id of the last read (main game thread vs a loader thread)
 	};
 	static std::mutex s_siteMutex;
-	static std::map<std::array<uint64_t, 8>, ReadSite> s_sites;
+	static std::map<std::array<uint64_t, 20>, ReadSite> s_sites;
 
 	void RecordReadSite(uint32_t length)
 	{
-		void* frames[10] = {};
-		const USHORT n = RtlCaptureStackBackTrace(1, 10, frames, nullptr);
+		void* frames[20] = {};
+		const USHORT n = RtlCaptureStackBackTrace(1, 20, frames, nullptr);
 		const uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
-		std::array<uint64_t, 8> key{};
-		for (USHORT i = 0; i < n && i < 8; i++)
+		std::array<uint64_t, 20> key{};
+		for (USHORT i = 0; i < n && i < 20; i++)
 			key[i] = (uintptr_t)frames[i] - base;
 
 		const uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -222,6 +223,7 @@ namespace LoadProfile
 		site.lastNs = now;
 		site.count++;
 		site.bytes += length;
+		site.thread = GetCurrentThreadId();
 	}
 
 	void ReportReadSites(double seconds)
@@ -232,10 +234,12 @@ namespace LoadProfile
 			total += site.count;
 		if (total >= 20)
 		{
-			std::vector<std::pair<const std::array<uint64_t, 8>*, const ReadSite*>> sorted;
+			std::vector<std::pair<const std::array<uint64_t, 20>*, const ReadSite*>> sorted;
 			for (auto& [key, site] : s_sites)
 				sorted.emplace_back(&key, &site);
 			std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.second->count > b.second->count; });
+			// ReportReadSites runs on the presenting (main game) thread.
+			LOGFN("[readsite] main (presenting) thread {}", GetCurrentThreadId());
 			for (size_t i = 0; i < sorted.size() && i < 4; i++)
 			{
 				const ReadSite& site = *sorted[i].second;
@@ -243,8 +247,8 @@ namespace LoadProfile
 				for (uint64_t rva : *sorted[i].first)
 					if (rva)
 						stack += fmt::format(" 0x{:X}", rva);
-				LOGFN("[readsite] {} reads ({:.1f} KB avg) every {:.1f} ms on average, stack{}", site.count,
-					site.bytes / 1024.0 / site.count, site.gaps ? site.gapNs / 1e6 / site.gaps : 0.0, stack);
+				LOGFN("[readsite] {} reads ({:.1f} KB avg) every {:.1f} ms on average, thread {}, stack{}", site.count,
+					site.bytes / 1024.0 / site.count, site.gaps ? site.gapNs / 1e6 / site.gaps : 0.0, site.thread, stack);
 			}
 		}
 		s_sites.clear();

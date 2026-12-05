@@ -99,3 +99,55 @@ GUEST_FUNCTION_HOOK_STDCALL(__imp__IoStartNextPacket, IoStartNextPacket);
 GUEST_FUNCTION_HOOK_STDCALL(__imp__IoStartPacket, IoStartPacket);
 GUEST_FUNCTION_HOOK_FASTCALL(__imp__IofCompleteRequest, IofCompleteRequest);
 GUEST_FUNCTION_HOOK_STDCALL(__imp__XcVerifyPKCS1Signature, XcVerifyPKCS1Signature);
+
+// ---- KeTickCount (kernel data export, ordinal 0x9C) ----
+// Heroes fix (loads ~3.5x slower than xemu, 2026-12-03): kernel *data* exports are variables the game reads through
+// the kernel thunk table. Nothing filled KeTickCount's slot (0x3866A0), so it kept the import marker 0x8000009C and
+// the game's GetTickCount (sub_278215: return *(*0x3866A0)) read a fixed memory word: the game's millisecond clock
+// never moved. (Shadow hooks its GetTickCount instead; that hook is Shadow-only.)
+// On the Xbox, KeTickCount is the number of milliseconds since boot, advanced by the timer interrupt every 1 ms.
+// Here: a 4-byte guest variable that a host thread updates about every millisecond (high-resolution timer, so it
+// doesn't advance in 15.6 ms steps), and the thunk slot points at it.
+#include <kernel/heap.h>
+#include <kernel/memory.h>
+#include <atomic>
+#include <chrono>
+#include <thread>
+
+static constexpr uint32_t kKeTickCountThunkSlot = 0x3866A0; // .rdata thunk table entry for ordinal 0x9C
+
+void HeroesInitKernelDataExports()
+{
+	auto base = g_memory.base;
+	if (X86_LOAD_U32(kKeTickCountThunkSlot) != 0x8000009C)
+	{
+		LOGN_WARNING("KeTickCount thunk slot doesn't hold ordinal 0x9C; not patched");
+		return;
+	}
+
+	auto* tick = (volatile uint32_t*)g_userHeap.Alloc(sizeof(uint32_t));
+	*tick = 0;
+	X86_STORE_U32(kKeTickCountThunkSlot, g_memory.MapVirtual((void*)tick));
+
+	std::thread([tick]
+	{
+		const auto start = std::chrono::steady_clock::now();
+		HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+		for (;;)
+		{
+			*tick = (uint32_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+			if (timer != nullptr)
+			{
+				LARGE_INTEGER due;
+				due.QuadPart = -10000; // 1 ms, relative, in 100 ns units
+				SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+				WaitForSingleObject(timer, INFINITE);
+			}
+			else
+			{
+				Sleep(1);
+			}
+		}
+	}).detach();
+	LOGN("KeTickCount: guest variable provided (thunk slot 0x3866A0)");
+}
