@@ -31,6 +31,8 @@ namespace FrameTrace
 	static int s_stepCount = 0;                          // per-draw captures taken in this trace
 	static const void* s_lastDecl = nullptr;            // last vertex declaration printed (reset per trace)
 	static uint32_t s_vsHandle = 0;                      // last SetVertexShader handle (for the Xbox vertex layout)
+	static GuestBuffer* s_stream0 = nullptr;             // last vertex buffer bound to stream 0 (to print small DIP draws)
+	static uint32_t s_stream0Stride = 0;
 	static VertexShaderMode s_vsMode = VertexShaderMode::FixedFunction;              // programmable vertex shaders used in the traced frame
 	static std::unordered_map<GuestBaseTexture*, int> s_ids;
 
@@ -63,6 +65,29 @@ namespace FrameTrace
 	{
 		const auto addr = (const uint8_t*)p;
 		return p != nullptr && !(addr >= g_memory.base && addr < g_memory.base + 0x10000);
+	}
+
+	// True if [p, p+size) is committed, readable memory (asks Windows; never touches the memory). Used before reading a
+	// vertex buffer's CPU copy: the buffer remembered for stream 0 can be freed or hold a bad pointer by the time a draw
+	// is traced (2026-12-05: reading one crashed the game on F9).
+	static bool Readable(const void* p, size_t size)
+	{
+		if (!Valid(p))
+			return false;
+		uintptr_t at = reinterpret_cast<uintptr_t>(p);
+		while (size > 0)
+		{
+			MEMORY_BASIC_INFORMATION mbi{};
+			if (VirtualQuery(reinterpret_cast<LPCVOID>(at), &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT ||
+				(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+				return false;
+			const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+			if (end - at >= size)
+				return true;
+			size -= end - at;
+			at = end;
+		}
+		return true;
 	}
 
 	// Returns the texture's id, describing it in the log the first time it is seen.
@@ -186,6 +211,17 @@ namespace FrameTrace
 	// Called for every render command while a frame is being recorded, before the command runs.
 	static void OnCommand(const RenderCommand& cmd)
 	{
+		// Stream 0's vertex buffer is tracked all the time (a HUD buffer is often bound in an earlier frame), and
+		// forgotten when it is destroyed.
+		if (cmd.type == RenderCommandType::SetStreamSource && cmd.setStreamSource.StreamNumber == 0)
+		{
+			s_stream0 = cmd.setStreamSource.vertexBuffer;
+			s_stream0Stride = cmd.setStreamSource.stride;
+		}
+		else if (cmd.type == RenderCommandType::DestructResource && cmd.destructResource.resource == s_stream0)
+		{
+			s_stream0 = nullptr;
+		}
 		if (!s_active)
 			return;
 
@@ -307,7 +343,7 @@ namespace FrameTrace
 					fprintf(s_log, "%d", c[HOST_D3DVS_CONSTREG_VREGDEFAULTS_FLAG_BASE * 4 + i] != 0.0f ? 1 : 0);
 				const float* sc = &c[HOST_D3DVS_SCREENSPACE_SCALE_BASE * 4];
 				const float* so = &c[HOST_D3DVS_SCREENSPACE_OFFSET_BASE * 4];
-				fprintf(s_log, " ssScale %.3g %.3g %.3g %.3g ssOffset %.3g %.3g %.3g %.3g", sc[0], sc[1], sc[2], sc[3],
+				fprintf(s_log, " ssScale %.9g %.9g %.4g %.4g ssOffset %.9g %.9g %.4g %.4g", sc[0], sc[1], sc[2], sc[3],
 					so[0], so[1], so[2], so[3]);
 			}
 			// Vertex layout as the host feeds it (D3D9-style elements: stream/offset/type/usage), and whether the normal
@@ -379,6 +415,34 @@ namespace FrameTrace
 					{
 						uint32_t dword;
 						memcpy(&dword, cmd.drawPrimitiveUP.vertexStreamZeroData + v * fullStride + i, 4);
+						fprintf(s_log, " %08X", dword);
+					}
+				}
+			}
+			// Small indexed draws (HUD boxes, sprites from a vertex buffer): print the vertices the indices refer to,
+			// read from the buffer's CPU copy (stream 0 only; the raw Xbox layout, positions first for screen-space
+			// HUD vertices). Same "| v<n> stride <s>:" format as above.
+			if (cmd.type == RenderCommandType::DrawIndexedPrimitive && count <= 8 && s_stream0Stride != 0 &&
+				Readable(s_stream0, sizeof(GuestBuffer)) && Readable(s_stream0->mappedMemory, s_stream0->dataSize))
+			{
+				const auto& dip = cmd.drawIndexedPrimitive;
+				const int16_t* indices = dip.pIndexData;
+				if (!Valid(indices) && Readable(dip.indexBuffer, sizeof(GuestBuffer)))
+					indices = static_cast<const int16_t*>(dip.indexBuffer->mappedMemory);
+				if (!Readable(indices ? indices + dip.startIndex : nullptr, count * sizeof(int16_t)))
+					indices = nullptr;
+				const uint32_t stride = std::min(s_stream0Stride, 48u);
+				for (uint32_t v = 0; indices != nullptr && v < count; v++)
+				{
+					const int64_t vertex = int64_t(dip.baseVertexIndex) + uint16_t(indices[dip.startIndex + v]);
+					const uint64_t offset = uint64_t(vertex) * s_stream0Stride;
+					if (vertex < 0 || offset + stride > s_stream0->dataSize)
+						break;
+					fprintf(s_log, " | v%u stride %u:", v, s_stream0Stride);
+					for (uint32_t i = 0; i + 4 <= stride; i += 4)
+					{
+						uint32_t dword;
+						memcpy(&dword, static_cast<const uint8_t*>(s_stream0->mappedMemory) + offset + i, 4);
 						fprintf(s_log, " %08X", dword);
 					}
 				}

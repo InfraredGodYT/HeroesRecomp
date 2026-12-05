@@ -638,3 +638,34 @@ added; the other hits were constants or data.
   the quad, and coverage of exact edges is unchanged.
 - Frame trace now logs stage 0's sampler (`smp0 f<min>/<mag>/<mip> a<u>/<v>`, plume enums) and every vertex of
   DrawPrimitiveUP draws with up to 4 vertices.
+
+### 2026-12-05: Omochao is silent in the special stage (original behavior, not a bug)
+- Voice playback: `sub_15090(voice, priority, owner)` picks a voice player (TObjSERIF table at `0x548724`) and calls
+  ADXT_StartAfs (`sub_2EECF0`) on `SH_VOICE_E.afs`, only if the byte at `[0x59A490]+0x17` is set.
+  CRI's 16 ADXT players are at `0x6553A0` (0xC0 each; +1 state, +0xAC name, +0xB8 AFS sector, +0xBC sectors);
+  voice players are 2 and 3. CRI error messages land in `0x6531C0`.
+- Hints: `sub_420C0` shows a hint and asks `sub_417F0` for its voice in the table at `0x3DDE58`
+  (8 bytes: int voice file, short hint id, short speaker; 13 = Omochao), and plays nothing for -1.
+- The special stage (stg40) shows hints 705-711 (`font/hint040e.bin`). Their table entries are all voice -1, and
+  `SH_VOICE_E.afs` has no special-stage Omochao file. Seaside Hill's tutorial hints (`TUT00_Hxx_OC`, AFS 4717+) play.
+- Checked by logging every ADXT player state change once per frame (temporary `Heroes_PollAdxtPlayers`, removed):
+  no voice starts during the special stage.
+  The GameCube version has no voice here either (owner check, 2026-12-05).
+
+
+### 2026-12-05: stray vertical line in the Mission Clear "Total Score" box (NV2A 1/16 px snapping, fixed: owner test)
+- The box is two fixed-function quads (left and right half, same texture) that meet at guest x = 333. In our
+  projection both edges land a hair either side of 333.0 (float error), so one pixel column is drawn by both and
+  the alpha blends twice: a lighter line. It was there with the dialog-font bias off too, so not caused by it.
+- The NV2A doesn't keep full float precision for screen positions: the Xbox D3D library adds 0.5 + 1/32 and the
+  chip truncates to 4 fractional bits (1/16 px). xemu does the same since PR #2183. After that, both edges are
+  exactly 333.0 and the top-left rule gives the column to one quad only.
+- Done in every vertex path with `nv2aSnapScreen(p) = trunc((p + 0.53125) * 16) / 16 - 0.5` (our coordinates use
+  pixel centres at +0.5, added by the host viewport):
+  - programmable shaders: `reverseScreenspaceTransform` in both `common_vs.hlsli` copies (host and XShaderRecomp);
+  - fixed function: `FixedFunctionVertexShader.hlsl` projects with the guest viewport in host register c220
+    (`HOST_D3DVS_FF_VIEWPORT`, written in `FlushRenderStateForMainThread`), snaps, and goes back to clip space.
+- This restores hardware behavior, so it is not a toggle. The dialog-font `kEdgeTieBias` stays: those edges are
+  whole numbers, which the snap doesn't change.
+- Gap: the prebuilt `HeroesRecompLib/shader/shader_cache.cpp` blobs (inherited from Shadow) don't have the snap.
+  They are only used when a shader's hash matches one of them.

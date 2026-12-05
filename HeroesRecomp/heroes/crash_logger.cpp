@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <kernel/memory.h>
 #include <os/logger.h>
 
@@ -135,5 +136,22 @@ extern "C" [[noreturn]] void x87_assume_failed(const char* function, int line)
 	LOGFN_ERROR("[crash] x87 stack depth assumption failed in {} (generated line {})", function, line);
 	fflush(stdout);
 	abort();
+}
+
+// CRI middleware errors (added 2026-12-04). CRI's error reporters
+// (sub_2F0000 / sub_2F0040, ADXERR_CallErrFunc1/2) copy every message into one guest buffer at 0x6531C0
+// (e.g. "E8101202 ADXT_StartAfs: can't open <file>"). Called once per presented frame: logs a new message and
+// clears its first byte, so a repeated error is logged again. Only touches guest memory: no recompiled code changes.
+void Heroes_PollCriError()
+{
+	constexpr uint32_t kCriErrorBuffer = 0x6531C0;
+	char* text = reinterpret_cast<char*>(g_memory.base) + kCriErrorBuffer;
+	if (text[0] == '\0')
+		return;
+	char copy[257];
+	memcpy(copy, text, 256);
+	copy[256] = '\0';
+	text[0] = '\0';
+	LOGFN_WARNING("[cri] {}", copy);
 }
 #endif

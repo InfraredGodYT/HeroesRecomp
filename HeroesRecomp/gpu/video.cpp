@@ -4338,11 +4338,7 @@ static void FlushViewport(const bool isFixed)
 	// font atlas). The Xbox evaluates that sample exactly. Moving the viewport up-left by 1/32 host pixel (on the
 	// rasterizer's 1/256 sub-pixel grid) puts every such pixel centre just inside the edge: coverage is unchanged
 	// (left/top edges still included, right/bottom still excluded) and the texcoord lands on the right texel.
-	// Testing switch (temporary): HEROES_EDGE_BIAS=0 turns the bias off.
-	static const float kEdgeTieBias = [] {
-		const char* env = getenv("HEROES_EDGE_BIAS");
-		return (env != nullptr && env[0] == '0') ? 0.0f : 1.0f / 32.0f;
-	}();
+	constexpr float kEdgeTieBias = 1.0f / 32.0f;
 	const bool isBackBuffer = (g_renderTarget == g_backBuffer);
 	const float halfPixelX = (isBackBuffer ? 0.5f : 0.5f * scaleX) - kEdgeTieBias;
 	const float halfPixelY = (isBackBuffer ? 0.5f : 0.5f * scaleY) - kEdgeTieBias;
@@ -5412,8 +5408,6 @@ int D3DDevice_Swap(X86Context& ctx, int32_t a1)
 	LoadProfile::Report(); // Heroes: prints load timings every 5 s while loading
 	extern void Heroes_PollCriError();
 	Heroes_PollCriError(); // Heroes: logs CRI (ADX/Sofdec) error messages, heroes/crash_logger.cpp
-	extern void Heroes_PollAdxtPlayers();
-	Heroes_PollAdxtPlayers(); // Heroes: temporary, logs CRI ADX player starts (Omochao voice investigation)
 
 	// Heroes fix (intro ran too fast): Heroes' game logic advances one fixed step per frame, so it relies on Present
 	// waiting for the 60 Hz vertical blank like on the Xbox. Shadow runs on a frame-time clock and doesn't need this.
