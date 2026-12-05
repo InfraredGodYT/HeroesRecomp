@@ -43,7 +43,8 @@
 	branch = heroes
 [submodule "tools/XShaderRecomp"]
 	path = tools/XShaderRecomp
-	url = https://github.com/FoxWorkshop/XShaderRecomp
+	url = https://github.com/InfraredGodYT/XShaderRecomp.git
+	branch = heroes
 [submodule "thirdparty/ddspp"]
 	path = thirdparty/ddspp
 	url = https://github.com/redorav/ddspp.git

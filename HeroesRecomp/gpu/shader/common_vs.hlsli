@@ -339,6 +339,16 @@ float _rcp(float src)
     return _rcc(src);
 }
 
+// Heroes (2026-12-05): NV2A screen-coordinate precision (xemu PR #2183). The Xbox D3D library adds 0.5 + 1/32 to
+// screen coordinates and the NV2A keeps only 4 fractional bits (1/16 px, truncated). Our coordinates use the plain
+// D3D convention (pixel centres at +0.5, added by the host viewport), so add the bias, truncate, and remove the 0.5.
+// Without this, two quads whose edges should meet at one pixel column can both cover it (seam lines).
+// Same function as in fixed_function/common_fixed_vs.hlsli.
+float2 nv2aSnapScreen(float2 p)
+{
+    return trunc((p + 0.53125f) * 16.0f) / 16.0f - 0.5f;
+}
+
 float4 reverseScreenspaceTransform(float4 oPos)
 {
 	// On Xbox, oPos should contain the vertex position in screenspace
@@ -352,8 +362,11 @@ float4 reverseScreenspaceTransform(float4 oPos)
 	// oPos.w and xboxViewportScale.z might be VERY big when a D24 depth buffer is used
 	// and multiplying oPos.xyz by oPos.w may cause precision issues.
      
+	// Heroes: oPos.xy are guest screen pixels here; snap them to the NV2A's 1/16 px grid first (nv2aSnapScreen).
+	oPos.xy = nv2aSnapScreen(oPos.xy);
+
 	// Reverse screenspace offset
-    oPos -= xboxScreenspaceOffset;  
+    oPos -= xboxScreenspaceOffset;
 	// Reverse screenspace scale
     oPos /= xboxScreenspaceScale;
 

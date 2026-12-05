@@ -1141,6 +1141,11 @@ const uint16_t HOST_D3DVS_CONSTREG_VREGDEFAULTS_SIZE = 16u;
 
 #define HOST_USER_CONFIG HOST_D3DVS_CONSTREG_FOGINFO + 1
 
+// Heroes (2026-12-05): guest viewport for fixed-function draws, {scale x, scale y, offset x, offset y} in guest pixels.
+// The FF vertex shader uses it to snap positions to the NV2A's 1/16 px grid (nv2aSnapScreen). Free register below FULL.
+#define HOST_D3DVS_FF_VIEWPORT 220
+static_assert(HOST_D3DVS_FF_VIEWPORT > HOST_USER_CONFIG && HOST_D3DVS_FF_VIEWPORT < HOST_D3DVS_CONSTREG_FULL);
+
 constexpr int PSH_XBOX_CONSTANT_MAX = 30;
 
 void DrawPrimitiveUP(X_D3DPRIMITIVETYPE PrimitiveType, uint32_t VertexCount, void* pVertexStreamZeroData, uint32_t VertexStreamZeroStride);
