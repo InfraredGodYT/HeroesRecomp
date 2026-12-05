@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <patches/global.h>
 #include <kernel/io/file_system.h>
+#include <heroes/one_archive.h>
 
 
 namespace fs = std::filesystem;
@@ -69,6 +70,12 @@ static std::vector<Mod> g_mods;
 static std::mutex g_afsMutex; // I'm paranoid
 static std::unordered_map<std::string, std::filesystem::path> g_afsReplacedFiles; // used on startup to check which files are replaced by mods
 static std::unordered_map<std::string, std::vector<std::string>> g_afsEntryNames; 
+static bool flagIndividualFileReplace = false; // true when any mod has replace.ini rules
+static std::string NormalizeArchiveName(std::string name);
+static std::string ToLowerAscii(std::string str) { std::transform(str.begin(), str.end(), str.begin(), [](unsigned char c) { return (char)std::tolower(c); }); return str; }
+
+// Heroes: a patched copy of a .one archive when mods replace entries in it, else empty (see the definition)
+static std::filesystem::path GetPatchedOneArchive(const std::string& archive, const std::filesystem::path& basePath);
 
 
 std::filesystem::path ModLoader::ResolvePath(std::string_view path)
@@ -109,25 +116,47 @@ std::filesystem::path ModLoader::ResolvePath(std::string_view path)
 
 	std::filesystem::path fsPath(std::move(pathStr));
 
-
-	for (int i = g_mods.size() - 1; i >= 0; i--) // iterate in reverse to prioritize later mods in the list (which are higher priority in mod loader)
+	// Heroes: the whole-file search is a lambda (an inline function, like a JS arrow function) so the .one step
+	// below can use its result as the base archive.
+	auto findModFile = [&]() -> std::filesystem::path
 	{
-		auto& mod = g_mods[i];
-
-		for (auto& includeDir : mod.includeDirs)
+		for (int i = g_mods.size() - 1; i >= 0; i--) // iterate in reverse to prioritize later mods in the list (which are higher priority in mod loader)
 		{
-			std::filesystem::path modPath = (includeDir / fsPath).lexically_normal();
-			if (std::filesystem::exists(modPath))
-				return s_cache.emplace(hash, modPath).first->second;
-		}
+			auto& mod = g_mods[i];
 
-		std::filesystem::path commonDir = mod.commonDir;
-		std::filesystem::path modPath = (commonDir / fsPath).lexically_normal();
-		if (std::filesystem::exists(modPath))
-			return s_cache.emplace(hash, modPath).first->second;
+			for (auto& includeDir : mod.includeDirs)
+			{
+				std::filesystem::path modPath = (includeDir / fsPath).lexically_normal();
+				if (std::filesystem::exists(modPath))
+					return modPath;
+			}
+
+			// Heroes fix: a mod without a game/ folder (only replace.ini) has an empty commonDir, and "" / path is
+			// relative to the exe folder, so files there (e.g. the portable save) were reported as mod files.
+			if (mod.commonDir.empty())
+				continue;
+
+			std::filesystem::path commonDir = mod.commonDir;
+			std::filesystem::path modPath = (commonDir / fsPath).lexically_normal();
+			if (std::filesystem::exists(modPath))
+				return modPath;
+		}
+		return {};
+	};
+
+	std::filesystem::path modFile = findModFile();
+
+	// Heroes: replace.ini rules for a .one are applied by serving a rebuilt copy of the archive. Its base is a
+	// mod's whole-file replacement if there is one, else the game's own file.
+	if (flagIndividualFileReplace && ToLowerAscii(fsPath.extension().string()) == ".one")
+	{
+		std::filesystem::path basePath = modFile.empty() ? (std::filesystem::path(GetMainGameFolder()) / fsPath).lexically_normal() : modFile;
+		std::filesystem::path patched = GetPatchedOneArchive(NormalizeArchiveName(fsPath.generic_string()), basePath);
+		if (!patched.empty())
+			return s_cache.emplace(hash, patched).first->second;
 	}
 
-	return s_cache.emplace(hash, std::filesystem::path{}).first->second;
+	return s_cache.emplace(hash, modFile).first->second;
 }
 
 std::vector<std::filesystem::path>* ModLoader::GetIncludeDirectories(size_t modIndex)
@@ -172,6 +201,10 @@ static std::string NormalizeArchiveName(std::string name)
 
 	while (name.starts_with('/'))
 		name.erase(0, 1);
+
+	// Heroes: every game file is under DVD/, so "[EN_PAWN.one]" and "[DVD/EN_PAWN.one]" name the same archive.
+	if (name.starts_with("dvd/"))
+		name.erase(0, 4);
 
 	if (name.ends_with(".one"))
 		name.resize(name.size() - 4);
@@ -540,6 +573,13 @@ static void LoadReplaceIni(const fs::path& modDir, const fs::path& iniPath, Mod*
 		Trim(archive);
 		archive = NormalizeArchiveName(archive);
 
+		// Heroes: per-entry replacement inside .afs (voices) isn't ported yet (Shadow's hook is disabled below).
+		if (archive.ends_with(".afs"))
+		{
+			LOGF_WARNING("{}: [{}] entries in .afs files can't be replaced yet in Heroes Recompiled; skipped", modinf->Name, group);
+			continue;
+		}
+
 		for (auto& [key, data] : *values)
 		{
 			std::string asset = key;
@@ -590,10 +630,10 @@ static void LoadReplaceIni(const fs::path& modDir, const fs::path& iniPath, Mod*
 						continue;
 					}
 
-					// game txd version is set to RW 3.7.0.2
+					// Heroes: the game's TXDs have RW version stamp 0x1400FFFF (Shadow's: 0x1C020037)
 					// other versions may not load so warn player just in case
-					if (txd.version != 0x1C020037)
-						LOGF_WARNING("{}: {}: RW version {:#x} does not match the game (0x1c020037)", modinf->Name, txdPath.string(), txd.version);
+					if (txd.version != 0x1400FFFF)
+						LOGF_WARNING("{}: {}: RW version {:#x} does not match the game (0x1400ffff)", modinf->Name, txdPath.string(), txd.version);
 
 					if (rule.file.empty())
 						rule.file = txdPath;
@@ -786,25 +826,20 @@ void ModLoader::ApplyHelperPatches()
 #endif // HEROES-TODO
 }
 
+// Heroes: entry names of a .one in Heroes' layout (heroes/one_archive.cpp), lower case. Shadow's layout differs.
 static std::vector<std::string> ReadOneFileAssetNames(const fs::path& path)
 {
 	std::vector<std::string> names;
 	std::ifstream file(path, std::ios::binary);
-	char header[0xB0];
+	std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	HeroesOne::Archive archive;
+	std::string error;
 
-	if (!file.read(header, sizeof(header)))
+	if (!HeroesOne::Parse(data, archive, error))
 		return names;
 
-	uint32_t count = *reinterpret_cast<uint32_t*>(header + 0x1C);
-	if (count > 0x4000)
-		return names;
-
-	std::vector<char> table(56 * count);
-	if (!file.read(table.data(), table.size()))
-		return names;
-
-	for (uint32_t i = 0; i < count; i++)
-		names.push_back(ToLower(std::string(table.data() + 56 * i, strnlen(table.data() + 56 * i, 44))));
+	for (auto& entry : archive.entries)
+		names.push_back(ToLower(entry.name));
 
 	return names;
 }
@@ -905,7 +940,6 @@ struct OneFileReplacement
 	std::shared_ptr<const std::vector<uint8_t>> data; // merged txd, served from memory instead of filePath
 };
 static ankerl::unordered_dense::map<uint32_t, xxHashMap<OneFileReplacement>> g_oneFileReplacements;
-static bool flagIndividualFileReplace = false;
 
 static std::string GetOneFileName(uint32_t oneFileAddr, TOneFile* oneFile)
 {
@@ -977,8 +1011,119 @@ static std::vector<const ModArchiveWorker*> FindAppendedFiles(const std::string&
 	return resultWK;
 }
 
+// Heroes: per-entry replacement in .one archives (replace.ini), done on the host (Phase 3, 2026-12-05).
+// When the game opens an archive that a rule matches, we build a copy with the replaced entries PRS-packed again,
+// and the file system serves that copy. Built once per session under <user folder>/mod_cache; the game's code is
+// unchanged. Shadow does this by hooking its archive loader instead (the #if 0 blocks below), but Heroes' .one
+// layout is different (heroes/one_archive.cpp).
+// The game unpacks an entry into a fixed-size buffer its caller allocated, and the archive doesn't record unpacked
+// sizes, so a replacement much bigger than the original can overflow that buffer: every growth gets a warning.
+static std::mutex g_patchedOneMutex;
+static std::unordered_map<std::string, std::filesystem::path> g_patchedOne; // archive -> rebuilt file, empty = untouched
+
+static std::filesystem::path GetPatchedOneArchive(const std::string& archive, const std::filesystem::path& basePath)
+{
+	constexpr size_t kMaxUnpacked = 64u << 20; // the biggest entry on the disc unpacks to ~5.3 MB
+
+	// std::lock_guard locks the mutex until the function returns, so two threads never build the same archive.
+	std::lock_guard lock(g_patchedOneMutex);
+	if (auto it = g_patchedOne.find(archive); it != g_patchedOne.end())
+		return it->second;
+	std::filesystem::path& result = g_patchedOne[archive]; // stays empty unless we build something
+
+	bool hasRule = std::any_of(g_mods.begin(), g_mods.end(), [&](const Mod& mod)
+		{
+			return std::any_of(mod.archiveWorker.begin(), mod.archiveWorker.end(), [&](const ModArchiveWorker& modWK) { return isMatchingName(modWK, archive); });
+		});
+	if (!hasRule)
+		return result;
+
+	std::vector<uint8_t> fileData;
+	HeroesOne::Archive one;
+	std::string error;
+	if (!ReadTXDFile(basePath, fileData) || !HeroesOne::Parse(fileData, one, error))
+	{
+		LOGF_IMPL(Error, "Mod Loader", "[{}] can't read {}: {}", archive, basePath.string(), error.empty() ? "file missing" : error);
+		return result;
+	}
+
+	bool changed = false;
+	for (auto& entry : one.entries)
+	{
+		XXH64_hash_t assetHash = HashLowerName(entry.name);
+		const ModArchiveWorker* replaceWK = FindReplacedFiles(archive, assetHash);
+		std::vector<const ModArchiveWorker*> appends = FindAppendedFiles(archive, assetHash);
+		if (!replaceWK && appends.empty())
+			continue;
+
+		std::vector<uint8_t> original;
+		const bool hasOriginal = HeroesOne::UnpackPRS(entry.packed, original, kMaxUnpacked);
+		std::vector<uint8_t> data;
+
+		if (replaceWK)
+		{
+			if (!ReadTXDFile(replaceWK->file, data))
+			{
+				LOGF_IMPL(Error, "Mod Loader", "[{}] {}: can't read {}", archive, entry.name, replaceWK->file.string());
+				continue;
+			}
+		}
+		else if (hasOriginal)
+		{
+			data = original;
+		}
+		else
+		{
+			LOGF_IMPL(Error, "Mod Loader", "[{}] {}: could not unpack the original file", archive, entry.name);
+			continue;
+		}
+
+		if (!appends.empty())
+		{
+			ParsedTxdData txd;
+			if (ParseTxd(data, txd, error))
+			{
+				size_t ogCount = txd.textures.size();
+				data = MergeTxd(txd, appends, archive);
+				LOGF_IMPL(Utility, "Mod Loader", "[{}] {}: {} textures, {} added by mods", archive, entry.name, txd.textures.size(), txd.textures.size() - ogCount);
+			}
+			else
+			{
+				LOGF_IMPL(Error, "Mod Loader", "[{}] {}: can't add textures, {}", archive, entry.name, error);
+				if (!replaceWK)
+					continue;
+			}
+		}
+
+		if (hasOriginal && data.size() > original.size())
+			LOGF_WARNING("[{}] {}: the new file unpacks to {} bytes, the original to {}. The game unpacks into a fixed-size buffer, so a much bigger file can crash it.",
+				archive, entry.name, data.size(), original.size());
+
+		entry.packed = HeroesOne::PackPRS(data);
+		changed = true;
+		LOGF_IMPL(Utility, "Mod Loader", "[{}] {}: replaced", archive, entry.name);
+	}
+
+	if (!changed)
+		return result;
+
+	std::filesystem::path outPath = GetUserPath() / "mod_cache" / (archive + ".one");
+	std::error_code ec;
+	std::filesystem::create_directories(outPath.parent_path(), ec);
+	std::vector<uint8_t> out = HeroesOne::Write(one);
+	std::ofstream file(outPath, std::ios::binary | std::ios::trunc);
+	if (!file.write(reinterpret_cast<const char*>(out.data()), out.size()))
+	{
+		LOGF_IMPL(Error, "Mod Loader", "[{}] can't write {}", archive, outPath.string());
+		return result;
+	}
+
+	result = outPath;
+	return result;
+}
+
 // TOneFile::LoadOneFileAsync
-#if 0 // HEROES-TODO: Shadow address(es) sub_1F7F0 not matched in Heroes yet (docs/shadow-matches.md)
+#if 0 // Shadow-only: Heroes' .one layout differs; Heroes rebuilds archives on the host instead (GetPatchedOneArchive)
 X86_FUNC_IMPL(__imp__sub_1F7F0);
 X86_OVERRIDE_FUNC(sub_1F7F0)
 {
@@ -990,7 +1135,7 @@ X86_OVERRIDE_FUNC(sub_1F7F0)
 
 	__imp__sub_1F7F0(ctx, base);
 }
-#endif // HEROES-TODO
+#endif // Shadow-only
 
 // Memo: table record has the uncompressed size at +44, data pointer at +48 and flags at +52.
 static std::shared_ptr<const std::vector<uint8_t>> MergeAppendedTxd(const std::string& archive, uint32_t record, const ModArchiveWorker* replaceWK, const std::vector<const ModArchiveWorker*>& appends)
@@ -1049,7 +1194,7 @@ static std::shared_ptr<const std::vector<uint8_t>> MergeAppendedTxd(const std::s
 // the game will then later use this size for allocating memory properly. (This table fix up runs for both normal and
 // async loads.)
 // later on a separate function we patch the file loading function to load the replacement file instead of the original one.
-#if 0 // HEROES-TODO: Shadow address(es) sub_1F360 not matched in Heroes yet (docs/shadow-matches.md)
+#if 0 // Shadow-only: Heroes' .one layout differs; Heroes rebuilds archives on the host instead (GetPatchedOneArchive)
 X86_FUNC_IMPL(__imp__sub_1F360);
 X86_OVERRIDE_FUNC(sub_1F360)
 {
@@ -1107,12 +1252,12 @@ X86_OVERRIDE_FUNC(sub_1F360)
 	else
 		g_oneFileReplacements[oneFileAddr] = std::move(replacements);
 }
-#endif // HEROES-TODO
+#endif // Shadow-only
 
 // TOneFile::OpenData
 // Now that we patched the asset table size, we can load the replacement file
 // instead of the original one.
-#if 0 // HEROES-TODO: Shadow address(es) sub_1F570 not matched in Heroes yet (docs/shadow-matches.md)
+#if 0 // Shadow-only: Heroes' .one layout differs; Heroes rebuilds archives on the host instead (GetPatchedOneArchive)
 X86_FUNC_IMPL(__imp__sub_1F570);
 X86_OVERRIDE_FUNC(sub_1F570)
 {
@@ -1169,7 +1314,7 @@ X86_OVERRIDE_FUNC(sub_1F570)
 
 	ctx.AddEsp(5); // we loaded the file ourselves, clean up the stack for the skipped function (4 args + ret addr)
 }
-#endif // HEROES-TODO
+#endif // Shadow-only
 
 // ADXT_StartAf(adxt, partition, entry)
 #if 0 // HEROES-TODO: Shadow address(es) sub_32A9A0 not matched in Heroes yet (docs/shadow-matches.md)

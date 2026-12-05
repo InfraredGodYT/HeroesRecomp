@@ -669,3 +669,35 @@ added; the other hits were constants or data.
   whole numbers, which the snap doesn't change.
 - Gap: the prebuilt `HeroesRecompLib/shader/shader_cache.cpp` blobs (inherited from Shadow) don't have the snap.
   They are only used when a shader's hash matches one of them.
+
+## 2026-12-05: Phase 3 start, mod loader on Heroes
+- **Whole-file replacement works unchanged**: every guest open (XCreateFile) asks `ModLoader::ResolvePath` first.
+  Heroes' files are all under `DVD/`, so a mod uses `mods/<Mod>/game/DVD/<file>`. Tested with SNG_STG01.adx.
+- **Heroes .one layout** (all 721 archives, 12,492 entries parsed): `u32 0, u32 size-12, u32 RW version`; a name-table
+  chunk (`u32 1, u32 0x4000, version`, 64-byte names, slots 0-1 empty); then per entry `u32 name index, u32 size,
+  u32 version` + PRS data (size a multiple of 4). Not Shadow's layout (0xB0 header, 56-byte records with unpacked
+  sizes), so Shadow's TOneFile hooks don't apply.
+- **How the game reads an entry**: `sub_52870` opens the archive as a RW memory stream, RwStreamFindChunk with the
+  name index as the chunk type, then unpacks with `sub_37D60` (PRS; byte-identical to Shadow's sub_192E0). Typed
+  readers on top: `sub_528F0` (TXD, 0x16), `sub_52960` (clump, 0x10), `sub_52C80` (raw copy). Their callers pass a
+  **fixed-size scratch buffer** (e.g. 0x4B000 for bob.one in sub_1F7B0, 0x7D000 for character models in
+  sub_77890) and the unpacker has no bound: a replacement that unpacks much bigger than the original can overflow
+  it, as on PC Heroes. The mod loader logs a warning for every replacement that grows.
+- **replace.ini for .one: host rebuild** (decided 2026-12-05). When the game opens an archive a rule matches, the
+  host rebuilds it (`heroes/one_archive.cpp`: parse, PRS pack/unpack, write) into `<user>/mod_cache/` and serves the
+  copy. The base is a mod's whole-file replacement if any. No game hooks, no recompile.
+  - Tested on the whole disc: parse+write reproduces all 721 files byte for byte; pack+unpack round-trips all
+    12,492 entries; our packer is 3.6% bigger than Sega's, 9 s for the whole disc.
+  - Tested in game: `GAME_DISP.TXD+=` (Team Dark lives icons renamed into Team Sonic's HUD) rebuilt
+    game_disp.one; a Python check confirmed only those five textures changed.
+  - Archive names: `[EN_PAWN.one]` and `[DVD/EN_PAWN.one]` both work (NormalizeArchiveName drops `dvd/`).
+  - Language variants: the English game loads `game_dispE.one`, not `game_disp.one` (first in-game test targeted the
+    wrong one). Mods must name the archive the game really opens; the `Loading '...'` log lines show it.
+- **Fixed (upstream bug)**: a mod with only `replace.ini` (no `game/` folder) has an empty commonDir, and
+  ResolvePath checked `"" / path`, i.e. relative to the exe folder: the portable `save\SaveMeta.xbx` was reported
+  as a mod file. Mods without a `game/` folder are now skipped in the whole-file search.
+  - TXD append warns unless the RW version is 0x1400FFFF (Heroes; Shadow's check used 0x1C020037).
+- **Not yet**: entries inside `.afs` (voices; Shadow hooks ADXT_StartAf, Heroes' ADXT_StartAfs is sub_2EECF0) log a
+  warning and are skipped. Aura colours (`colors.ini`) stay off (Shadow's effect code).
+- CRI mounts `d:\dvd` for its own file layer at startup (`sub_26A790`); its opens use lowercase paths and which
+  files it touches first varies between runs, so don't expect a fixed open order in logs.

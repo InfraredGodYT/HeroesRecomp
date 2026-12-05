@@ -5,11 +5,11 @@ What is ported, disabled or still bound to Shadow. Update with every change.
 ## Status (2026-12-05)
 **Phase 2 milestones all reached:** boot → intro movie → title → Story Select → Seaside Hill (Team Sonic) to the goal
 ring → special stage → save, quit, load (2026-12-01).
-- The owner's gameplay tests find it faithful to the original. Every known difference has been fixed: the clock,
+- Gameplay matches the original. Every known difference has been fixed: the clock,
   pacing, input, graphics and font bugs (crashes 1-18 and later, see `docs/notes.md`).
 - Recompiler: `[speed_hacks]` off, `debug = true` (bring-up checks). Both stay that way until a decision to turn them
   on, one at a time.
-- `HEROES-TODO` blocks left: **52** (65 at first build). The list is below.
+- `HEROES-TODO` blocks left: **49** (65 at first build). The list is below.
 
 ## Recompiler config (`HeroesRecompLib/config/recompConfig.toml`)
 - `function_hooks`: **131** addresses.
@@ -41,7 +41,7 @@ ring → special stage → save, quit, load (2026-12-01).
 - Diagnostics: `crash_logger.cpp` (`[crash]`, `[cri]` lines), `sampling_profiler.cpp` (F10), `load_profile.h`.
   `gpu/frame_trace.inl` (F9) is also ours.
 
-## `HEROES-TODO` blocks (52)
+## `HEROES-TODO` blocks (49)
 Find them with `git grep -n "HEROES-TODO:"`. Each is `#if 0` code that still targets Shadow, so the original Heroes
 code runs unmodified there.
 
@@ -79,7 +79,10 @@ Each needs a Ghidra check before porting, because the matcher found no Heroes ma
   Saving and loading already work without them.
 
 ### Phase 3 (SA Mod Manager)
-- `mod/mod_loader.cpp`: 7 blocks of hooks into game file loading, plus Shadow's spin-trail colour table.
+- Done another way: the 3 Shadow `.one` hooks (LoadOneFileAsync, table fix-up, OpenData). Heroes rebuilds archives on
+  the host (`heroes/one_archive.cpp`, `GetPatchedOneArchive`); the blocks are now marked `Shadow-only`.
+- Open: `.afs` entry replacement (Shadow's ADXT_StartAf hook), aura colours (effect spawn, EffectObject ctor,
+  spin-trail table): 4 blocks.
 
 ### Shadow-only: stays off, or gets a Heroes version later
 - Discord presence (`app.cpp`, `main.cpp`)
@@ -95,9 +98,18 @@ Each needs a Ghidra check before porting, because the matcher found no Heroes ma
 `python -I tools/xbe_tools/shadow_bindings.py` lists them. All are in `misc/rich_presence/shadow/shadow.cpp` and
 `ui/multiplayer_hud.cpp`. Both modules are unreachable, because their `Start`/`Init`/`Draw` calls are disabled.
 
+## Mod loader (Phase 3)
+- SA Mod Manager layout: `mods/<Mod>/mod.ini`; the profile `mods/.modloader/profiles/Default.json` (or
+  `profiles.json` + the selected profile) lists `EnabledMods` and `EnabledCodes`.
+- Whole-file replacement: `mods/<Mod>/game/DVD/<file>`. Works.
+- Single entries in `.one` archives: `replace.ini` (`[archive.one]` then `ENTRY.DFF=path`, or `TEX.TXD+=file.txd`
+  to add/replace textures). Works (host rebuild, `mod_cache/`).
+- Not yet: `.afs` entries, aura colours, a Heroes profile in SA Mod Manager itself, built-in codes.
+
 ## Next
 1. **Phase 3: SA Mod Manager.**
-   - Adapt `mod/mod_loader.cpp` to Heroes' paths (the 7 blocks above) and test a simple file replacement.
-   - Then built-in codes for the Codes tab.
+   - Built-in codes for the Codes tab.
+   - `.afs` entry replacement (voices).
+   - A Heroes Recompiled profile in SA Mod Manager (X-Hax).
 2. Optional cleanup from the "Open" list, one Ghidra-checked function at a time.
 3. Phase 4 groundwork: the main-loop frame-time hook (sub_57630 equivalent) for opt-in high FPS.
