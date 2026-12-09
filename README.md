@@ -1,3 +1,5 @@
+Now Archived due to the existence of [Heroes Recompiled](https://github.com/projectarchangelrecomped/RecompHeroes).
+
 # Heroes Recompiled
 
 Heroes Recompiled is an unofficial, work-in-progress PC port of the original Xbox version of Sonic Heroes (2003), made through static recompilation.
